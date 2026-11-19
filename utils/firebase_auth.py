@@ -715,6 +715,7 @@ def _auth_asset_data() -> dict[str, str]:
         "farm": (farm_path, "image/jpeg" if farm_path.suffix.lower() == ".jpg" else "image/png"),
         "green": (assets_dir / "bako_sweet_green_background.png", "image/png"),
         "logo": (assets_dir / "bakosweet.png", "image/png"),
+        "corner": (assets_dir / "bako_corner_flourish.svg", "image/svg+xml"),
     }
     encoded: dict[str, str] = {}
     for name, (path, mime) in definitions.items():
@@ -728,14 +729,14 @@ FIREBASE_AUTH_HTML = """
   <svg class="firebase-auth-svg-defs" aria-hidden="true" width="0" height="0">
     <defs>
       <clipPath id="firebase-auth-farm-clip" clipPathUnits="objectBoundingBox">
-        <path d="M 0 0 H .8 C .93 .25 1 .75 .8 1 H 0 Z"></path>
+        <path d="M 0 -.02 H .74 C .93 .12 .99 .31 .99 .50 C .99 .69 .93 .88 .74 1.02 H 0 Z"></path>
       </clipPath>
     </defs>
   </svg>
   <div class="firebase-auth-curve-layer" aria-hidden="true">
     <img id="firebase-auth-farm-image" class="firebase-auth-farm-image" alt="">
-    <svg class="firebase-auth-curve-border" viewBox="0 0 100 100" preserveAspectRatio="none">
-      <path d="M 80 0 C 93 25 100 75 80 100"></path>
+    <svg class="firebase-auth-curve-border" viewBox="0 0 1 1" preserveAspectRatio="none">
+      <path d="M 0 -.02 H .74 C .93 .12 .99 .31 .99 .50 C .99 .69 .93 .88 .74 1.02"></path>
     </svg>
   </div>
   <section class="firebase-auth-branding" aria-label="Bako Sweet branding">
@@ -749,19 +750,19 @@ FIREBASE_AUTH_HTML = """
     </div>
   </section>
   <section class="firebase-auth-stage" aria-label="Authentication">
+    <img id="firebase-auth-corner-decoration" class="firebase-auth-corner-decoration" alt="" aria-hidden="true">
     <div class="firebase-auth-card">
       <h3 id="firebase-auth-title">Welcome to Bako Sweet</h3>
       <p id="firebase-auth-subtitle" class="firebase-auth-note">Sign in to access your inventory dashboard.</p>
       <div id="firebase-auth-loading" class="firebase-auth-loading" role="status" aria-live="polite">Checking your sign-in session…</div>
       <div id="firebase-auth-tabs" hidden></div>
       <div id="firebase-auth-login-panel" hidden>
-        <label>Email<input id="firebase-auth-email" type="email" autocomplete="username"></label>
-        <label>Password<input id="firebase-auth-password" type="password" autocomplete="current-password"></label>
+        <label class="firebase-auth-field"><span class="firebase-auth-visually-hidden">Email</span><span class="firebase-auth-input-shell"><svg class="firebase-auth-field-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5h18v13H3zM3.5 6l8.5 7 8.5-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"></path></svg><input id="firebase-auth-email" type="email" autocomplete="username" aria-label="Email" placeholder="Email"></span></label>
+        <label class="firebase-auth-field"><span class="firebase-auth-visually-hidden">Password</span><span class="firebase-auth-input-shell"><svg class="firebase-auth-field-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"></rect><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path></svg><input id="firebase-auth-password" type="password" autocomplete="current-password" aria-label="Password" placeholder="Password"><button id="firebase-auth-password-toggle" class="firebase-auth-password-toggle" type="button" aria-label="Show password" aria-pressed="false"><svg class="firebase-auth-eye-open" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M2.5 12s3.2-5 9.5-5 9.5 5 9.5 5-3.2 5-9.5 5-9.5-5-9.5-5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"></path><circle cx="12" cy="12" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"></circle></svg><svg class="firebase-auth-eye-closed" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13.5C5.3 16.4 8.3 18 12 18s6.7-1.6 9-4.5M6.1 15.9l-1.2 1.3M9.2 17.2l-.4 1.6M14.8 17.2l.4 1.6M17.9 15.9l1.2 1.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path></svg></button></span></label>
         <button id="firebase-auth-reset" class="firebase-auth-link firebase-auth-forgot" type="button">Forgot password?</button>
         <div class="firebase-auth-actions"><button id="firebase-auth-login" class="firebase-auth-primary" type="button">Sign In</button><button id="firebase-auth-verify" type="button" hidden>Send verification email</button></div>
         <div class="firebase-auth-divider" aria-hidden="true"></div>
         <button id="firebase-auth-signup-tab" class="firebase-auth-link firebase-auth-invite-link" type="button">Have an invitation? <span>Create an Account</span></button>
-        <div class="firebase-auth-footer">Secure, invitation-only access</div>
       </div>
       <div id="firebase-auth-signup-panel" hidden>
         <h3 class="firebase-auth-secondary-title">Create an Account</h3>
@@ -781,30 +782,41 @@ FIREBASE_AUTH_HTML = """
 """
 
 FIREBASE_AUTH_CSS = """
-.firebase-auth-shell { width: 100%; min-height: 100vh; min-height: 100dvh; position: relative; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); overflow: hidden; background: #004f3d; color: #153d32; font-family: inherit; }
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@500;600;800&display=swap');
+.firebase-auth-shell { width: 100%; min-height: 100vh; min-height: 100dvh; position: relative; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); overflow: hidden; background: #014525; color: #153d32; font-family: inherit; }
 .firebase-auth-branding, .firebase-auth-stage { min-height: 100vh; min-height: 100dvh; position: relative; display: grid; place-items: center; box-sizing: border-box; }
 .firebase-auth-branding { isolation: isolate; overflow: hidden; background: transparent; z-index: 3; }
 .firebase-auth-stage { z-index: 1; }
 .firebase-auth-svg-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
-.firebase-auth-curve-layer { position: absolute; inset: 0 auto 0 0; z-index: 2; width: calc(50% + clamp(28px, 4.5vw, 68px)); overflow: hidden; pointer-events: none; background: transparent; }
-.firebase-auth-curve-layer::before { content: ""; position: absolute; inset: 0; z-index: 1; background: linear-gradient(to bottom, rgba(5, 15, 20, .05) 0%, rgba(5, 15, 20, .15) 35%, rgba(5, 15, 20, .42) 70%, rgba(5, 15, 20, .55) 100%), linear-gradient(135deg, rgba(255, 174, 71, .16), rgba(205, 95, 23, .1)), linear-gradient(135deg, rgba(5, 29, 22, .08), rgba(4, 45, 31, .26)); clip-path: url(#firebase-auth-farm-clip); }
-.firebase-auth-farm-image { position: absolute; inset: 0; z-index: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; clip-path: url(#firebase-auth-farm-clip); }
+.firebase-auth-curve-layer { position: absolute; inset: 0 auto 0 0; z-index: 2; width: calc(50% + clamp(28px, 4.5vw, 68px)); overflow: visible; pointer-events: none; background: transparent; }
+.firebase-auth-curve-layer::before { content: ""; position: absolute; inset: 0; z-index: 1; background: linear-gradient(to bottom, rgba(5, 15, 20, .04) 0%, rgba(5, 15, 20, .11) 35%, rgba(5, 15, 20, .30) 70%, rgba(5, 15, 20, .43) 100%), linear-gradient(135deg, rgba(255, 186, 75, .22), rgba(205, 95, 23, .08)), linear-gradient(135deg, rgba(5, 29, 22, .04), rgba(4, 45, 31, .18)); clip-path: url(#firebase-auth-farm-clip); }
+.firebase-auth-farm-image { position: absolute; inset: 0; z-index: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; filter: saturate(1.24) contrast(1.12) brightness(1.05); clip-path: url(#firebase-auth-farm-clip); }
 .firebase-auth-curve-border { position: absolute; inset: 0; z-index: 2; width: 100%; height: 100%; overflow: visible; }
-.firebase-auth-curve-border path { fill: none; stroke: #f47c35; stroke-width: 1.8; stroke-linecap: round; }
+.firebase-auth-curve-border path { fill: none; stroke: #f47c35; stroke-width: .018; stroke-linecap: round; }
 .firebase-auth-branding-content { position: relative; z-index: 3; text-align: center; color: #fff; padding: 2rem; text-shadow: 0 2px 16px rgba(0,0,0,.35); }
-.firebase-auth-logo { display: block; width: min(270px, 62vw); height: auto; margin: 0 auto 1.45rem; }
-.firebase-auth-brand-name, .firebase-auth-brand-subtitle { color: #fff; font-size: clamp(2.35rem, 3.8vw, 3rem); font-weight: 800; line-height: 1.08; letter-spacing: -.03em; }
+.firebase-auth-branding-content::before { content: ""; position: absolute; left: 50%; top: 75%; z-index: 0; width: min(560px, calc(100% + 24px)); height: clamp(190px, 27vw, 270px); transform: translate(-50%, -50%); background: radial-gradient(ellipse at center, rgba(0, 0, 0, .68) 0%, rgba(0, 0, 0, .48) 35%, rgba(0, 0, 0, .22) 65%, transparent 100%); pointer-events: none; }
+.firebase-auth-branding-content > * { position: relative; z-index: 1; }
+.firebase-auth-logo { display: block; width: min(350px, 72vw); height: auto; margin: 0 auto .7rem; }
+.firebase-auth-brand-name, .firebase-auth-brand-subtitle { color: #fff; font-size: clamp(2.8rem, 4.7vw, 3.7rem); font-weight: 800; line-height: 1.05; letter-spacing: -.03em; }
 .firebase-auth-brand-subtitle { margin-top: .08rem; }
-.firebase-auth-brand-rule { display: block; width: min(228px, 53vw); height: 55px; margin: .25rem auto 0; overflow: visible; }
-.firebase-auth-stage { padding: clamp(1rem, 4vw, 3.5rem); background-color: #004f3d; background-image: var(--firebase-auth-green); background-size: cover; background-position: center; }
-.firebase-auth-card { width: min(100%, 470px); padding: clamp(1.35rem, 3vw, 2.35rem); border: 1px solid rgba(255,247,232,.6); border-radius: 1rem; background: #fff7e8; color: #174a39; box-shadow: 0 18px 50px rgba(0, 30, 20, .25); box-sizing: border-box; }
+.firebase-auth-brand-rule { display: block; width: min(390px, 70vw); height: 64px; margin: -.35rem auto 0; overflow: visible; }
+.firebase-auth-stage { padding: clamp(1rem, 4vw, 3.5rem); background: transparent; }
+.firebase-auth-corner-decoration { position: absolute; right: 0; bottom: 0; z-index: 0; display: block; width: clamp(240px, 38vw, 520px); max-width: 58%; height: auto; max-height: 65%; object-fit: contain; object-position: bottom right; pointer-events: none; }
+.firebase-auth-card { position: relative; z-index: 1; width: min(100%, 470px); padding: clamp(1.35rem, 3vw, 2.35rem); border: 1px solid transparent; border-radius: 1rem; background: linear-gradient(145deg, rgba(255,255,255,.6) 0%, rgba(255,255,255,0) 30%), linear-gradient(155deg, #fffdf7 0%, #fff5e5 52%, #eed9b8 100%); color: #174a39; box-shadow: 0 10px 18px rgba(0, 30, 18, .3), 0 30px 58px rgba(0, 25, 15, .48), 0 0 28px rgba(168, 213, 162, .32); filter: drop-shadow(0 18px 22px rgba(0, 24, 12, .28)); box-sizing: border-box; }
+.firebase-auth-card::before, .firebase-auth-card::after { content: ""; position: absolute; pointer-events: none; box-sizing: border-box; border-radius: inherit; }
+.firebase-auth-card::before { inset: -11px; border: 3px solid #b8e7b3; border-radius: calc(1rem + 11px); }
+.firebase-auth-card::after { inset: -3px; border: 2px solid #004322; border-radius: calc(1rem + 3px); }
 .firebase-auth-card h3 { margin: 0 0 .35rem; color: #174a39; font-size: clamp(1.35rem, 2vw, 1.7rem); }.firebase-auth-note { color: #4a685c; margin: 0 0 1rem; }
+#firebase-auth-title { margin: 0 0 .45rem; color: #004322; font-family: Inter, sans-serif; font-size: clamp(1.625rem, 2.4vw, 1.75rem); font-weight: 800; line-height: 1.12; letter-spacing: -.5px; text-align: center; white-space: nowrap; max-width: 100%; }
+#firebase-auth-subtitle { margin: 0 0 .65rem; color: #004322; font-family: Inter, sans-serif; font-size: 16px; font-weight: 500; letter-spacing: 0; line-height: 1.5; text-align: center; max-width: 100%; overflow-wrap: anywhere; }
 .firebase-auth-secondary-title { font-size: 1.35rem !important; margin-top: 0 !important; }.firebase-auth-loading { color: #4a685c; min-height: 1.35rem; margin: .4rem 0 .8rem; }
 .firebase-auth-card label { display: grid; gap: .3rem; margin: .7rem 0; color: #174a39; font-size: .84rem; font-weight: 700; }.firebase-auth-card input { border: 1px solid #b9cfc0; border-radius: .5rem; padding: .65rem .75rem; background: #fffdf7; color: #173e31; font: inherit; font-weight: 500; box-sizing: border-box; width: 100%; }.firebase-auth-card input:focus { outline: 3px solid rgba(244,124,53,.28); border-color: #f47c35; }
+ .firebase-auth-login-panel .firebase-auth-field { gap: 0; margin: .45rem 0; }.firebase-auth-visually-hidden { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0, 0, 0, 0) !important; white-space: nowrap !important; border: 0 !important; }.firebase-auth-input-shell { display: flex; align-items: center; gap: .65rem; width: 100%; min-height: 48px; box-sizing: border-box; padding: 0 .75rem; border: 1px solid #91ad9c; border-radius: 11px; background: #fffdf7; color: #004322; }.firebase-auth-input-shell:focus-within { border-color: #4f8062; box-shadow: 0 0 0 3px rgba(79,128,98,.2); }.firebase-auth-input-shell .firebase-auth-field-icon { width: 22px; height: 22px; flex: 0 0 22px; color: #174a39; }.firebase-auth-input-shell input { min-width: 0; flex: 1 1 auto; height: 44px; padding: 0; border: 0; outline: none !important; border-radius: 0; background: transparent; color: #004322 !important; -webkit-text-fill-color: #004322 !important; caret-color: #004322 !important; }.firebase-auth-input-shell input::placeholder { color: #4f8062; opacity: 1; }.firebase-auth-input-shell input:-webkit-autofill, .firebase-auth-input-shell input:-webkit-autofill:hover, .firebase-auth-input-shell input:-webkit-autofill:focus { background-color: #fffdf7 !important; background-image: none !important; -webkit-box-shadow: 0 0 0 1000px #fffdf7 inset !important; box-shadow: 0 0 0 1000px #fffdf7 inset !important; color: #004322 !important; -webkit-text-fill-color: #004322 !important; caret-color: #004322 !important; }.firebase-auth-input-shell input:autofill { background-color: #fffdf7 !important; background-image: none !important; box-shadow: 0 0 0 1000px #fffdf7 inset !important; color: #004322 !important; -webkit-text-fill-color: #004322 !important; caret-color: #004322 !important; }.firebase-auth-password-toggle { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 30px; width: 30px; height: 34px; margin: 0; padding: 0 !important; border: 0 !important; border-radius: 50% !important; background: transparent !important; color: #004322 !important; cursor: pointer; }.firebase-auth-password-toggle:hover, .firebase-auth-password-toggle:focus-visible { background: rgba(23,74,57,.08) !important; color: #004322 !important; }.firebase-auth-password-toggle svg { width: 21px; height: 21px; }.firebase-auth-password-toggle[hidden], .firebase-auth-password-toggle svg[hidden] { display: none; }
 .firebase-auth-name-row { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }.firebase-auth-actions { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .95rem; }.firebase-auth-card button { border: 0; border-radius: .5rem; padding: .7rem .8rem; background: #f47c35; color: #173426; font-weight: 750; cursor: pointer; }.firebase-auth-card button[hidden] { display: none; }
-.firebase-auth-primary { width: 100%; }.firebase-auth-link { padding: .15rem 0 !important; background: transparent !important; color: #315f4e !important; font-size: .82rem; font-weight: 600 !important; text-align: left; }.firebase-auth-link:hover, .firebase-auth-link:focus-visible { color: #d85e20 !important; text-decoration: underline; }.firebase-auth-forgot { margin-top: -.25rem; }.firebase-auth-invite-link { width: 100%; text-align: center; margin-top: .8rem; }.firebase-auth-invite-link span { color: #c9541c; font-weight: 800; }.firebase-auth-back-link { margin-top: .8rem; width: 100%; text-align: center; }.firebase-auth-divider { height: 1px; background: #d7e0d5; margin: 1.1rem 0 .2rem; }.firebase-auth-footer { color: #6d887a; font-size: .75rem; text-align: center; margin-top: .9rem; }
+.firebase-auth-primary { width: 100%; }.firebase-auth-link { padding: .15rem 0 !important; background: transparent !important; color: #315f4e !important; font-size: .82rem; font-weight: 600 !important; text-align: left; }.firebase-auth-link:hover, .firebase-auth-link:focus-visible { color: #d85e20 !important; text-decoration: underline; }.firebase-auth-forgot { margin-top: -.25rem; }.firebase-auth-invite-link { width: 100%; text-align: center; margin-top: .8rem; }.firebase-auth-invite-link span { color: #c9541c; font-weight: 800; }.firebase-auth-back-link { margin-top: .8rem; width: 100%; text-align: center; }.firebase-auth-divider { height: 1px; background: #d7e0d5; margin: 1.1rem 0 .2rem; }
 #firebase-auth-status { margin-top: .8rem; color: #9b3a23; font-size: .84rem; min-height: 0; }
-@media (max-width: 760px) { .firebase-auth-shell { grid-template-columns: 1fr; min-height: auto; }.firebase-auth-branding { min-height: 320px; }.firebase-auth-stage { min-height: auto; padding: 1rem; }.firebase-auth-curve-layer { width: 100%; height: 320px; bottom: auto; }.firebase-auth-farm-image { clip-path: none; }.firebase-auth-curve-border { display: none; }.firebase-auth-card { margin: 0 auto; }.firebase-auth-branding-content { padding: 1.5rem; }.firebase-auth-logo { width: min(185px, 70vw); margin-bottom: 1rem; }.firebase-auth-brand-name, .firebase-auth-brand-subtitle { font-size: clamp(2rem, 8vw, 2.5rem); }.firebase-auth-brand-rule { width: min(200px, 65vw); height: 50px; } }
+@media (min-width: 761px) and (max-width: 1180px) { .firebase-auth-shell { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }.firebase-auth-branding-content { padding: 1.25rem; }.firebase-auth-logo { width: min(270px, 34vw); margin-bottom: .45rem; }.firebase-auth-brand-name, .firebase-auth-brand-subtitle { font-size: clamp(2rem, 4.4vw, 3rem); }.firebase-auth-brand-rule { width: min(300px, 38vw); height: 52px; }.firebase-auth-stage { padding: clamp(1rem, 2.2vw, 2rem); }.firebase-auth-card { width: min(100%, 430px); padding: 1.5rem; }.firebase-auth-card #firebase-auth-title { font-size: clamp(1.5rem, 2.4vw, 1.75rem); }.firebase-auth-curve-layer { width: calc(45% + clamp(24px, 4vw, 48px)); } }
+@media (max-width: 900px), (max-width: 1024px) and (orientation: portrait) { .firebase-auth-shell { grid-template-columns: 1fr; width: 100%; max-width: 100vw; min-height: auto; overflow-x: hidden; overflow-y: visible; }.firebase-auth-branding { width: 100%; min-height: clamp(430px, 112vw, 520px); overflow: visible; }.firebase-auth-branding::after { content: ""; position: absolute; left: 0; right: 0; bottom: -3px; width: 100%; height: 6px; z-index: 4; background: #f47c35; border: 0; border-radius: 0; transform: none; pointer-events: none; }.firebase-auth-stage { width: 100%; min-height: auto; padding: 1rem 14px 1.5rem; box-sizing: border-box; justify-items: center; }.firebase-auth-curve-layer { width: 100%; max-width: 100%; height: clamp(430px, 112vw, 520px); bottom: auto; overflow: hidden; border-radius: 0 !important; clip-path: none !important; -webkit-clip-path: none !important; mask: none !important; -webkit-mask: none !important; }.firebase-auth-curve-layer::before { inset: 0; width: 100%; height: 100%; clip-path: none !important; -webkit-clip-path: none !important; mask: none !important; -webkit-mask: none !important; border-radius: 0 !important; background: linear-gradient(to bottom, rgba(5, 15, 20, .04) 0%, rgba(5, 15, 20, .11) 35%, rgba(5, 15, 20, .30) 70%, rgba(5, 15, 20, .43) 100%), linear-gradient(135deg, rgba(255, 186, 75, .22), rgba(205, 95, 23, .08)), linear-gradient(135deg, rgba(5, 29, 22, .04), rgba(4, 45, 31, .18)); }.firebase-auth-farm-image { width: 100%; max-width: 100%; clip-path: none !important; -webkit-clip-path: none !important; mask: none !important; -webkit-mask: none !important; border-radius: 0 !important; }.firebase-auth-curve-border { display: none; }.firebase-auth-corner-decoration { display: none; }.firebase-auth-card { width: min(100%, 470px); max-width: 470px; margin: 0 auto; }.firebase-auth-card #firebase-auth-title { font-size: clamp(1.25rem, 7.2vw, 1.75rem); }.firebase-auth-branding-content { width: 100%; max-width: none; box-sizing: border-box; padding: 1.5rem .75rem 2rem; display: flex; flex-direction: column; align-items: center; }.firebase-auth-logo { width: min(220px, 62vw); margin: 0 auto .75rem; }.firebase-auth-brand-name, .firebase-auth-brand-subtitle { width: 100%; text-align: center; font-size: clamp(2rem, 8.5vw, 2.8rem); }.firebase-auth-brand-rule { width: min(300px, 78vw); height: 54px; margin: -.2rem auto 0; } }
 @media (max-width: 430px) { .firebase-auth-name-row { grid-template-columns: 1fr; gap: 0; }.firebase-auth-card { padding: 1.15rem; } }
 """
 
@@ -815,6 +827,7 @@ export default function(component) {
   const authShell = parentElement.querySelector('.firebase-auth-shell');
   const authFarmImage = parentElement.querySelector('#firebase-auth-farm-image');
   const authLogo = parentElement.querySelector('#firebase-auth-logo');
+  const authCornerDecoration = parentElement.querySelector('#firebase-auth-corner-decoration');
   const authAssets = data?.assets || {};
   if (authShell) {
     if (authAssets.farm) authShell.style.setProperty('--firebase-auth-farm', `url("${authAssets.farm}")`);
@@ -822,12 +835,16 @@ export default function(component) {
   }
   if (authFarmImage && authAssets.farm) { authFarmImage.src = authAssets.farm; authFarmImage.onerror = () => { authFarmImage.removeAttribute('src'); }; }
   if (authLogo && authAssets.logo) { authLogo.src = authAssets.logo; authLogo.onerror = () => { authLogo.removeAttribute('src'); }; }
+  if (authCornerDecoration && authAssets.corner) { authCornerDecoration.src = authAssets.corner; authCornerDecoration.onerror = () => { authCornerDecoration.removeAttribute('src'); }; }
   const authTitle = parentElement.querySelector('#firebase-auth-title');
   const authSubtitle = parentElement.querySelector('#firebase-auth-subtitle');
   const loading = parentElement.querySelector('#firebase-auth-loading');
   const authTabs = parentElement.querySelector('#firebase-auth-tabs');
   const email = parentElement.querySelector('#firebase-auth-email');
   const password = parentElement.querySelector('#firebase-auth-password');
+  const passwordToggle = parentElement.querySelector('#firebase-auth-password-toggle');
+  const passwordEyeOpen = parentElement.querySelector('.firebase-auth-eye-open');
+  const passwordEyeClosed = parentElement.querySelector('.firebase-auth-eye-closed');
   const login = parentElement.querySelector('#firebase-auth-login');
   const reset = parentElement.querySelector('#firebase-auth-reset');
   const verify = parentElement.querySelector('#firebase-auth-verify');
@@ -843,7 +860,7 @@ export default function(component) {
   const inviteCode = parentElement.querySelector('#firebase-auth-invite-code');
   const signup = parentElement.querySelector('#firebase-auth-signup');
   const status = parentElement.querySelector('#firebase-auth-status');
-  if (!authTitle || !authSubtitle || !email || !password || !login || !reset || !verify || !logout || !status || !signupEmail || !signupPassword || !signupFirstName || !signupLastName || !inviteCode || !signup || !loginTab || !signupTab || !loginPanel || !signupPanel || !loading || !authTabs) return;
+  if (!authTitle || !authSubtitle || !email || !password || !passwordToggle || !passwordEyeOpen || !passwordEyeClosed || !login || !reset || !verify || !logout || !status || !signupEmail || !signupPassword || !signupFirstName || !signupLastName || !inviteCode || !signup || !loginTab || !signupTab || !loginPanel || !signupPanel || !loading || !authTabs) return;
   let idToken = null;
   let firebaseAuth = null;
   let currentUser = null;
@@ -915,6 +932,7 @@ export default function(component) {
   const showLogin = () => { loading.hidden = true; authTitle.hidden = false; authSubtitle.hidden = false; authTabs.hidden = true; loginPanel.hidden = false; signupPanel.hidden = true; verify.hidden = true; };
   const showSignup = () => { loading.hidden = true; authTitle.hidden = true; authSubtitle.hidden = true; authTabs.hidden = true; loginPanel.hidden = true; signupPanel.hidden = false; verify.hidden = true; };
   const showRestoring = () => { loading.hidden = false; loading.textContent = 'Restoring your session…'; authTitle.hidden = true; authSubtitle.hidden = true; authTabs.hidden = true; loginPanel.hidden = true; signupPanel.hidden = true; verify.hidden = true; };
+  const showSigningOut = () => { loading.hidden = false; loading.textContent = 'Signing out…'; authTitle.hidden = true; authSubtitle.hidden = true; authTabs.hidden = true; loginPanel.hidden = true; signupPanel.hidden = true; verify.hidden = true; };
   const showUnverified = () => { showLogin(); verify.hidden = false; show('Verify your Firebase email address before accessing the dashboard.'); };
   const startRecoveryTimer = () => {
     if (recoveryTimer) window.clearTimeout(recoveryTimer);
@@ -926,7 +944,7 @@ export default function(component) {
       }
     }, 15000);
   };
-  startRecoveryTimer();
+  if (!data?.force_signout) startRecoveryTimer();
   const handleUser = async (user) => {
     if (disposed) return;
     currentUser = user || null;
@@ -934,7 +952,7 @@ export default function(component) {
       runtime.handoffUid = null;
       runtime.handoffPromise = null;
       handoffInFlight = false;
-      if (!data?.authenticated && !data?.verification_only) { showLogin(); startRecoveryTimer(); }
+      if (!data?.authenticated && !data?.verification_only) { showLogin(); if (!data?.force_signout) startRecoveryTimer(); }
       return;
     }
     if (data?.authenticated || data?.verification_only) {
@@ -982,6 +1000,10 @@ export default function(component) {
   };
   loginTab.onclick = showLogin;
   signupTab.onclick = showSignup;
+  let passwordVisible = false;
+  const setPasswordVisibility = (visible) => { passwordVisible = Boolean(visible); password.type = passwordVisible ? 'text' : 'password'; passwordToggle.setAttribute('aria-label', passwordVisible ? 'Hide password' : 'Show password'); passwordToggle.setAttribute('aria-pressed', String(passwordVisible)); passwordEyeOpen.toggleAttribute('hidden', !passwordVisible); passwordEyeClosed.toggleAttribute('hidden', passwordVisible); };
+  setPasswordVisibility(false);
+  passwordToggle.onclick = (event) => { event.preventDefault(); event.stopPropagation(); setPasswordVisibility(!passwordVisible); password.focus({preventScroll: true}); };
   login.onclick = async () => {
     try {
       login.disabled = true;
@@ -1040,6 +1062,7 @@ export default function(component) {
     logout.hidden = true;
     if (!data?.verification_only) {
       if (data?.auth_error) showLogin();
+      else if (data?.force_signout) showSigningOut();
       else showRestoring();
     }
   }
@@ -1055,8 +1078,21 @@ export default function(component) {
         appId: config.appId,
       }, appName);
       firebaseAuth = firebaseApp.auth();
+      if (data?.force_signout) {
+        // Intentional logout is terminal for this component run: do not wait
+        // on persistence, restore a token, or re-enter the auth listener.
+        runtime.handler = null;
+        runtime.handoffUid = null;
+        runtime.handoffPromise = null;
+        handoffInFlight = false;
+        showSigningOut();
+        await withTimeout(firebaseAuth.signOut(), 12000, 'Firebase sign-out timed out.');
+        idToken = null;
+        currentUser = null;
+        showLogin();
+        return;
+      }
       await withTimeout(firebaseAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL), 12000, 'Firebase session persistence timed out.');
-      if (data?.force_signout) await withTimeout(firebaseAuth.signOut(), 12000, 'Firebase sign-out timed out.');
       runtime.handler = handleUser;
       if (!runtime.listener) runtime.listener = firebaseAuth.onIdTokenChanged((user) => runtime.handler && runtime.handler(user));
       if (firebaseAuth.currentUser && !data?.auth_error && !data?.verification_only) runtime.handler(firebaseAuth.currentUser);
@@ -1064,9 +1100,15 @@ export default function(component) {
     } catch (error) {
       if (recoveryTimer) window.clearTimeout(recoveryTimer);
       showLogin();
-      show(String(error?.message || '').toUpperCase().includes('TIMED OUT')
-        ? 'Firebase session restoration timed out. Check your connection and retry.'
-        : 'Firebase sign-in is unavailable. Check the Web App configuration and network connection.');
+      if (data?.force_signout) {
+        show(String(error?.message || '').toUpperCase().includes('TIMED OUT')
+          ? 'Signing out timed out. Refresh the page and retry.'
+          : 'Sign out could not be completed. Refresh the page and retry.');
+      } else {
+        show(String(error?.message || '').toUpperCase().includes('TIMED OUT')
+          ? 'Firebase session restoration timed out. Check your connection and retry.'
+          : 'Firebase sign-in is unavailable. Check the Web App configuration and network connection.');
+      }
     }
   };
   initializeFirebaseAuth();

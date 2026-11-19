@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400" fill="none" aria-hidden="true">
+  <title>Bako Sweet bottom-right orange flourish</title>
+  <!-- Transparent canvas. All shapes form a self-contained corner motif. -->
+  <!-- Deep forest-green backdrop sweep. -->
+  <path d="M 0 400 C 155 313, 364 136, 600 42 L 600 400 Z" fill="#00613D"/>
+  <!-- Lower emerald sweep leaves dimensional contrast at bottom right. -->
+  <path d="M 130 400 C 310 299, 454 261, 600 249 L 600 400 Z" fill="#004322"/>
+  <!-- Broad orange ribbon, sweeping diagonally up to the right. -->
+  <path d="M 67 400 C 224 319, 403 151, 600 88 L 600 203 C 446 219, 288 319, 190 400 Z" fill="#F77D20"/>
+  <!-- Golden accent running along the lower inner edge of the ribbon. -->
+  <path d="M 173 400 C 305 319, 461 211, 600 186 L 600 234 C 455 257, 337 327, 244 400 Z" fill="#FFAA36"/>
+  <!-- Delicate bright glint follows the lower ribbon edge. -->
+  <path d="M 244 400 C 337 327, 455 257, 600 234" stroke="#FFC35D" stroke-width="2" stroke-opacity="0.55"/>
+</svg>

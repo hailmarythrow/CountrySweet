@@ -173,9 +173,10 @@ WEATHER_CODES = {
 }
 
 
-def get_welcome(timezone: str = "America/Los_Angeles") -> tuple[str, str, str]:
+def get_welcome(timezone: str = "America/Los_Angeles", first_name: str | None = None) -> tuple[str, str, str]:
     now = datetime.now(ZoneInfo(timezone))
     greeting = "Good Morning" if now.hour < 12 else "Good Afternoon" if now.hour < 17 else "Good Evening"
+    greeting = f"{greeting}, {first_name}!" if first_name else f"{greeting}!"
     return greeting, now.strftime("%A, %B %d, %Y"), now.strftime("%I:%M:%S %p %Z")
 
 
@@ -1439,9 +1440,9 @@ def apply_weather_unit_preference() -> None:
     st.session_state.weather_unit = "celsius" if selected == "Celsius" else "fahrenheit"
 
 
-def render_top_header() -> tuple[object | None, object]:
+def render_top_header(firebase_employee: FirebaseEmployee | None = None) -> tuple[object | None, object]:
     """Render the compact header, weather card, and workbook status/uploader."""
-    greeting, date, clock = get_welcome(st.session_state.timezone)
+    greeting, date, clock = get_welcome(st.session_state.timezone, _refresh_first_name(firebase_employee))
     if "weather_location" not in st.session_state:
         st.session_state.weather_location = DEFAULT_LOCATION.copy()
     if "weather_unit" not in st.session_state:
@@ -1494,7 +1495,7 @@ def render_top_header() -> tuple[object | None, object]:
                     """,
                     unsafe_allow_javascript=True,
                 )
-                st.subheader(f"{greeting},")
+                st.subheader(greeting)
                 st.write("A clear view of stored inventory, demand coverage, and product mix.")
         with right_col:
             with st.container(key="header_right_stack"):
@@ -1506,11 +1507,6 @@ def render_top_header() -> tuple[object | None, object]:
                     )
                     unit_label = "°C" if st.session_state.weather_unit == "celsius" else "°F"
                     condition_label = html.escape(str(weather["condition"]))
-                    if weather.get("is_cached"):
-                        condition_label = f"Cached · {condition_label}"
-                        updated_label = _timestamp_label(weather.get("observed_at"))
-                        if updated_label != "Not available":
-                            condition_label += f" · Updated {updated_label}"
                     weather_markup = (
                         "<div class='cs-weather-widget'>"
                         f"<div class='cs-weather-icon'>{weather_icon_svg(weather.get('weather_code'), weather.get('is_day', True))}</div>"
@@ -1867,7 +1863,7 @@ upload_panel_started_ready = bool(
     and st.session_state.get("active_workbook_report") is not None
     and not st.session_state.get("workbook_replace_open", False)
 )
-uploaded, upload_content_slot = render_top_header()
+uploaded, upload_content_slot = render_top_header(firebase_employee)
 
 # A requested saved-data refresh is intentionally performed after the hero has
 # rendered once, so the user sees the compact "Refreshing..." state before the

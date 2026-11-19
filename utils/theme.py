@@ -55,6 +55,78 @@ def apply_theme(dark: bool, header_image_path: Path | None = None) -> None:
         padding-top: 2rem !important; padding-right: 1.25rem !important;
         padding-bottom: 1.1rem !important; padding-left: 1.25rem !important;
     }}
+    /* Full-viewport unauthenticated surface. Scope this to the keyed auth
+       container so signed-in dashboard spacing remains unchanged. */
+    #stMainBlockContainer:has(div.st-key-firebase_auth_page),
+    [data-testid="stMainBlockContainer"]:has(div.st-key-firebase_auth_page) {{
+        width: 100% !important; max-width: none !important; margin: 0 !important;
+        padding: 0 !important; box-sizing: border-box;
+    }}
+    #stMainBlockContainer:has(div.st-key-firebase_auth_page) > div,
+    [data-testid="stMainBlockContainer"]:has(div.st-key-firebase_auth_page) > div {{
+        width: 100% !important; max-width: none !important; margin: 0 !important;
+        padding: 0 !important; box-sizing: border-box;
+    }}
+    div.st-key-firebase_auth_page {{
+        width: 100% !important; max-width: none !important; min-height: 100dvh !important;
+        margin: 0 !important; padding: 0 !important; box-sizing: border-box;
+    }}
+    div.st-key-firebase_auth_page > div {{
+        width: 100% !important; max-width: none !important; min-height: 100dvh !important;
+        margin: 0 !important; padding: 0 !important; box-sizing: border-box;
+    }}
+    body:has(.st-key-firebase_auth_page) header,
+    body:has(.st-key-firebase_auth_page) [data-testid="stHeader"],
+    body:has(.st-key-firebase_auth_page) [data-testid="stToolbar"],
+    body:has(.st-key-firebase_auth_page) [data-testid="stDecoration"],
+    body:has(.st-key-firebase_auth_page) #stDecoration {{
+        display: none !important;
+    }}
+    body:has(.st-key-firebase_auth_page) [data-testid="stAppViewContainer"],
+    body:has(.st-key-firebase_auth_page) [data-testid="stMain"] {{
+        margin-top: 0 !important; padding-top: 0 !important; padding-bottom: 0 !important;
+    }}
+    body:has(.st-key-firebase_auth_page) [data-testid="stAppViewBlockContainer"] {{
+        width: 100% !important; max-width: none !important;
+        margin: 0 !important; padding: 0 !important; box-sizing: border-box;
+    }}
+    body:has(.st-key-firebase_auth_page) [data-testid="stMain"] > div,
+    body:has(.st-key-firebase_auth_page) [data-testid="stMain"] > div > div {{
+        margin-top: 0 !important; padding-top: 0 !important;
+    }}
+    body:has(.st-key-firebase_auth_page) [data-testid="stMain"] [data-testid="stVerticalBlock"] {{
+        gap: 0 !important;
+    }}
+    /* Streamlit renders the theme <style> block as a zero-height first child
+       of the main vertical block. Its 1rem flex gap therefore becomes a
+       visible 16px offset before the auth surface. Remove that actual gap,
+       rather than shifting the surface with a transform or negative margin. */
+    [data-testid="stMainBlockContainer"] > div.stVerticalBlock:has(.st-key-firebase_auth_page) {{
+        gap: 0 !important;
+    }}
+    body:has(.st-key-firebase_auth_page) {{
+        margin: 0 !important; overflow-x: hidden !important;
+    }}
+    /* Keep every authentication-only outer surface on the same exact
+       deep-green color, including responsive layouts and any exposed edge. */
+    html:has(.st-key-firebase_auth_page),
+    body:has(.st-key-firebase_auth_page),
+    body:has(.st-key-firebase_auth_page) #root,
+    body:has(.st-key-firebase_auth_page) [data-testid="stApp"],
+    body:has(.st-key-firebase_auth_page) [data-testid="stAppViewContainer"],
+    body:has(.st-key-firebase_auth_page) [data-testid="stMain"],
+    body:has(.st-key-firebase_auth_page) [data-testid="stAppViewBlockContainer"],
+    body:has(.st-key-firebase_auth_page) #stMainBlockContainer {{
+        background: #014525 !important;
+    }}
+    @media (min-width: 761px) and (min-height: 820px) {{
+        html:has(.st-key-firebase_auth_page),
+        body:has(.st-key-firebase_auth_page),
+        body:has(.st-key-firebase_auth_page) [data-testid="stAppViewContainer"],
+        body:has(.st-key-firebase_auth_page) [data-testid="stMain"] {{
+            overflow-y: hidden !important;
+        }}
+    }}
     [data-testid="stHeader"] {{ background: var(--cs-background); }}
     [data-testid="stMain"] h1, [data-testid="stMain"] h2, [data-testid="stMain"] h3 {{ color: var(--cs-heading) !important; }}
     section[data-testid="stSidebar"] {{ background: var(--cs-sidebar); border-right: 1px solid var(--cs-border); width: 245px !important; min-width: 245px !important; max-width: 245px !important; flex: 0 0 245px !important; }}
