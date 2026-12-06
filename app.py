@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from io import BytesIO
 import html
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -27,22 +28,32 @@ from utils.charts import (
     load_comparison,
     loads_timeline,
     measure_timeline,
-    packout_chart,
 )
-from utils.excel_loader import REPORT_SCHEMA_VERSION, frame_for, load_inventory_workbook, normalize_frame, report_to_frame, timings_to_frame, workbook_content_id
+from utils.excel_loader import REPORT_SCHEMA_VERSION, build_shared_inventory_dataset, frame_for, load_inventory_workbook, normalize_frame, report_to_frame, timings_to_frame, workbook_content_id
 from utils.theme import apply_theme
 from utils.ui import render_chart, render_quality_summary, render_upload_error, render_upload_success, source_caption
 from utils.validation import apply_filters, options, source_period, standardized_dimension_options
-from utils.local_workbook_link import LocalWorkbookLink, choose_workbook, load_link, save_link
+from utils.local_workbook_link import LocalWorkbookLink, choose_workbook, load_link, save_link, should_publish_snapshot
+from utils.workbook_switcher import (
+    UNKNOWN as UNKNOWN_WORKBOOK_VERSION,
+    available_counterpart,
+    counterpart_version,
+    expected_filename,
+    identify_workbook,
+)
 from utils.dashboard_snapshot import (
     DEFAULT_NAMESPACE as DEFAULT_DEV_SNAPSHOT_NAMESPACE,
     DashboardSnapshotError,
     SnapshotSource,
     active_snapshot_version,
     publish_dashboard_snapshot,
+    publish_private_dashboard_snapshot,
+    private_snapshot_namespace,
+    read_snapshot_publication_activity,
     read_snapshot_refresh_metadata,
     record_snapshot_refresh,
     restore_dashboard_snapshot,
+    restore_private_dashboard_snapshot,
 )
 from utils.firebase_auth import (
     FirebaseAuthConfig,
@@ -69,12 +80,22 @@ from utils.firebase_admin_client import get_firebase_app, runtime_setting
 from utils.x_blocking import (
     build_comparison,
     build_organic_outlook,
+    build_shortage_radar_cells,
+    build_x_blocking_decision,
     comparison_periods,
+    current_reporting_period_target,
     organic_horizon_options,
+    prepare_shortage_radar_rows,
     pricing_assessment,
     reference_price_comparison,
     reconciliation_report,
+    radar_timeline_key,
+    radar_hierarchy_dimensions,
+    selected_radar_context,
+    radar_window_bounds,
+    selected_radar_point,
     source_inventory,
+    shortage_radar_figure,
 )
 
 LOGO_PATH = Path(__file__).resolve().parent / "assets" / "Country_Sweet_Produce_Logo_HD.png"
@@ -116,6 +137,13 @@ def _env_flag(name: str, default: bool = False) -> bool:
 # Development-only local OneDrive-sync demonstration. This is deliberately
 # opt-in and does not activate Graph or Country Sweet employee authentication.
 ENABLE_LOCAL_WORKBOOK_DEMO = _env_flag("BAKO_LOCAL_WORKBOOK_DEMO", False)
+# Keep local-file synchronization behind a second, explicit switch.  The
+# normal employee dashboard must never discover or activate a local file just
+# because a developer once linked one on this machine.  Developers can still
+# opt into the isolated workflow with BAKO_LOCAL_WORKBOOK_TEST_MODE=true.
+LOCAL_WORKBOOK_TEST_MODE = ENABLE_LOCAL_WORKBOOK_DEMO and _env_flag(
+    "BAKO_LOCAL_WORKBOOK_TEST_MODE", False
+)
 # Development-only persistence is opt-in and never uses the production active
 # workbook metadata pointer. It stores dashboard-ready frames only.
 ENABLE_DEV_FIRESTORE_SNAPSHOTS = _env_flag("BAKO_DEV_FIRESTORE_SNAPSHOTS", False)
@@ -149,6 +177,10 @@ SHOW_PURCHASING_LOADS = False
 X_BLOCKING_SCENARIO_QUANTITY_KEY = "x_blocking_scenario_quantity"
 X_BLOCKING_SCENARIO_SLIDER_KEY = "x_blocking_scenario_slider"
 X_BLOCKING_SCENARIO_EXACT_KEY = "x_blocking_scenario_exact"
+AMBER_THRESHOLD_KEY = "x_blocking_amber_threshold_lbs"
+AMBER_THRESHOLD_TEXT_KEY = "x_blocking_amber_threshold_text"
+AMBER_THRESHOLD_ERROR_KEY = "x_blocking_amber_threshold_error"
+RADAR_RENDER_VERSION = "three-part-row-badges-v2"
 LOGGER.info(
     "snapshot.config app_path=%s enabled=%s namespace=%s firebase_project=%s",
     Path(__file__).resolve(),
@@ -192,6 +224,28 @@ def _sync_x_blocking_from_exact_input() -> None:
     st.session_state[X_BLOCKING_SCENARIO_QUANTITY_KEY] = int(
         st.session_state.get(X_BLOCKING_SCENARIO_EXACT_KEY, 0)
     )
+
+
+def _sync_amber_threshold_from_text() -> None:
+    """Commit comma-formatted threshold text as a non-negative integer."""
+    raw = str(st.session_state.get(AMBER_THRESHOLD_TEXT_KEY, "")).strip()
+    cleaned = raw.replace(",", "")
+    if cleaned.isdigit():
+        value = int(cleaned)
+        st.session_state[AMBER_THRESHOLD_KEY] = value
+        st.session_state[AMBER_THRESHOLD_TEXT_KEY] = f"{value:,}"
+        st.session_state[AMBER_THRESHOLD_ERROR_KEY] = ""
+    else:
+        st.session_state[AMBER_THRESHOLD_ERROR_KEY] = "Enter a non-negative whole number."
+
+
+def _adjust_amber_threshold(delta: int) -> None:
+    """Apply the existing 10,000-lb step without storing display commas."""
+    current = int(st.session_state.get(AMBER_THRESHOLD_KEY, 200_000) or 0)
+    value = max(0, current + int(delta))
+    st.session_state[AMBER_THRESHOLD_KEY] = value
+    st.session_state[AMBER_THRESHOLD_TEXT_KEY] = f"{value:,}"
+    st.session_state[AMBER_THRESHOLD_ERROR_KEY] = ""
 
 
 def demo_data() -> pd.DataFrame:
@@ -487,6 +541,114 @@ def cached_workbook_report(_content: bytes, content_id: str, report_schema: str)
     return load_inventory_workbook(_content)
 
 
+def _radar_cache_key(
+    workbook_version_id: str,
+    selected_varieties: tuple[str, ...],
+    selected_sizes: tuple[str, ...],
+    classifications: tuple[str, ...],
+    amber_threshold_lbs: int,
+    radar_mode: str = "",
+    period_ids: tuple[str, ...] = (),
+) -> str:
+    """Build a stable cache key for deterministic radar work.
+
+    The dataframes themselves are deliberately passed as underscore-prefixed
+    cache arguments below.  The active workbook content/version id and every
+    calculation-affecting selection are explicit key material, so a rerun
+    never reuses data across workbook versions or threshold/filter changes.
+    """
+    payload = repr(
+        (
+            str(workbook_version_id),
+            REPORT_SCHEMA_VERSION,
+            tuple(selected_varieties),
+            tuple(selected_sizes),
+            tuple(classifications),
+            int(amber_threshold_lbs),
+            str(radar_mode),
+            tuple(period_ids),
+        )
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@st.cache_data(show_spinner=False, max_entries=128)
+def _cached_shortage_radar_cells(
+    _inventory_frame: pd.DataFrame,
+    workbook_version_id: str,
+    parser_schema: str,
+    selected_varieties: tuple[str, ...],
+    selected_sizes: tuple[str, ...],
+    classifications: tuple[str, ...],
+    amber_threshold_lbs: int,
+):
+    """Cache the full-season normalized radar matrix by workbook version.
+
+    Navigation changes only the visible slice.  Keeping this deterministic
+    transformation in Streamlit's data cache avoids repeating the expensive
+    cross-join and per-period aggregation on every Previous/Next click while
+    leaving session state (window position and selections) uncached.
+    """
+    del parser_schema  # schema participates in the cache key intentionally
+    return build_shortage_radar_cells(
+        _inventory_frame,
+        list(selected_varieties),
+        list(selected_sizes),
+        list(classifications),
+        amber_threshold_lbs=float(amber_threshold_lbs),
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=128)
+def _cached_radar_display_rows(
+    _radar_cells: pd.DataFrame,
+    workbook_version_id: str,
+    radar_data_key: str,
+    radar_mode: str,
+):
+    """Cache paired/grouped row expansion for one active radar dataset."""
+    del workbook_version_id, radar_data_key
+    return prepare_shortage_radar_rows(_radar_cells, radar_mode)
+
+
+@st.cache_data(show_spinner=False, max_entries=128)
+def _cached_radar_hierarchy(
+    _display_cells: pd.DataFrame,
+    workbook_version_id: str,
+    display_key: str,
+):
+    """Cache the explorer's classification/variety/size tree."""
+    del workbook_version_id, display_key
+    return radar_hierarchy_dimensions(_display_cells)
+
+
+@st.cache_data(show_spinner=False, max_entries=256)
+def _cached_shortage_radar_figure(
+    _display_cells: pd.DataFrame,
+    workbook_version_id: str,
+    display_key: str,
+    renderer_version: str = RADAR_RENDER_VERSION,
+    selected_row_key: str = "",
+    selected_period_id: str = "",
+):
+    """Cache only rendered windows; the Plotly figure never contains hidden weeks."""
+    del workbook_version_id, display_key, renderer_version
+    return shortage_radar_figure(_display_cells, selected_row_key, selected_period_id)
+
+
+@st.cache_data(show_spinner=False, max_entries=256)
+def _cached_x_blocking_decision(
+    _display_cells: pd.DataFrame,
+    workbook_version_id: str,
+    display_key: str,
+    row_key: str,
+    period_id: str,
+):
+    """Cache the selected-cell decision calculation without caching UI state."""
+    del workbook_version_id, display_key
+    return build_x_blocking_decision(_display_cells, row_key, period_id)
+
+
 def _read_linked_workbook(path_text: str) -> tuple[Path, bytes, object]:
     """Read a local .xlsx safely, retrying transient Excel-save states."""
     cleaned = str(path_text or "").strip()
@@ -555,6 +717,81 @@ def _pacific_timestamp_label(value: object) -> str:
         return str(value)
 
 
+def _render_workbook_activity_history(snapshot_id: str | None, refreshed_by: str) -> None:
+    """Render a lazy, keyboard-accessible publication activity panel."""
+    expanded = bool(st.session_state.get("workbook_activity_expanded", False))
+    label_name = refreshed_by or "Unknown publisher"
+    chevron = "▾" if expanded else "▸"
+    if st.button(
+        f"{chevron}  Last refreshed by {label_name}" if refreshed_by else f"{chevron}  Last refreshed",
+        key="workbook_activity_toggle",
+        type="tertiary",
+    ):
+        st.session_state.workbook_activity_expanded = not expanded
+        if not expanded:
+            st.session_state.workbook_activity_limit = 10
+            st.session_state.workbook_activity_loaded_key = ""
+        st.rerun()
+    if not expanded or not snapshot_id:
+        return
+
+    limit = max(10, int(st.session_state.get("workbook_activity_limit", 10)))
+    # Include the eligibility-rule version so a running session cannot reuse a
+    # pre-filter list that still contains legacy unknown publishers.
+    loaded_key = f"verified-publishers-v1:{snapshot_id}:{limit}"
+    if st.session_state.get("workbook_activity_loaded_key") != loaded_key:
+        try:
+            st.session_state.workbook_activity_records = read_snapshot_publication_activity(
+                namespace=DEV_SNAPSHOT_NAMESPACE,
+                limit=limit + 1,
+            )
+        except Exception as exc:
+            LOGGER.exception("dashboard_snapshot.activity_history_read_failed snapshot_id=%s", snapshot_id)
+            st.session_state.workbook_activity_error = str(exc)
+            st.session_state.workbook_activity_records = []
+        else:
+            st.session_state.workbook_activity_error = ""
+        st.session_state.workbook_activity_loaded_key = loaded_key
+
+    records = list(st.session_state.get("workbook_activity_records") or [])
+    has_more = len(records) > limit
+    visible_records = records[:limit]
+    with st.container(key="workbook_activity_panel"):
+        st.markdown("<div class='cs-workbook-activity-title'>Recent Workbook Activity</div>", unsafe_allow_html=True)
+        error = st.session_state.get("workbook_activity_error")
+        if error:
+            st.markdown(
+                "<div class='cs-workbook-activity-empty'>Activity history is temporarily unavailable.</div>",
+                unsafe_allow_html=True,
+            )
+        elif not visible_records:
+            st.markdown(
+                "<div class='cs-workbook-activity-empty'>No verified workbook publication history available yet.</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            for record in visible_records:
+                publisher = html.escape(str(record.get("publisher_label") or "Unknown publisher"))
+                filename = html.escape(str(record.get("source_filename") or "Workbook filename unavailable"))
+                role = str(record.get("publisher_role") or "").strip()
+                role_markup = f"<span class='cs-workbook-activity-role'>{html.escape(role.title())}</span>" if role else ""
+                timestamp = html.escape(_pacific_timestamp_label(record.get("published_at")))
+                st.markdown(
+                    "<article class='cs-workbook-activity-entry'>"
+                    "<div class='cs-workbook-activity-entry-head'><span class='cs-workbook-activity-status' aria-label='Successful publication'>✓</span>"
+                    f"<strong>{publisher}</strong><span class='cs-workbook-activity-action'>Workbook published</span>{role_markup}</div>"
+                    f"<div class='cs-workbook-activity-file'>{filename}</div>"
+                    f"<div class='cs-workbook-activity-time'>{timestamp}</div>"
+                    "</article>",
+                    unsafe_allow_html=True,
+                )
+        if has_more and not error:
+            if st.button("Load more", key="workbook_activity_load_more", type="tertiary"):
+                st.session_state.workbook_activity_limit = limit + 10
+                st.session_state.workbook_activity_loaded_key = ""
+                st.rerun()
+
+
 def _render_snapshot_publication_identity() -> None:
     """Show persisted publisher metadata without changing it on reads."""
     if not ENABLE_DEV_FIRESTORE_SNAPSHOTS:
@@ -598,6 +835,10 @@ def _activate_workbook(
     # previous Firebase reload message must not linger on the replacement.
     st.session_state.workbook_refresh_status = ""
     st.session_state.workbook_refresh_error = ""
+    st.session_state.workbook_activity_expanded = False
+    st.session_state.workbook_activity_loaded_key = ""
+    st.session_state.workbook_activity_records = []
+    st.session_state.workbook_activity_error = ""
     st.session_state.pop("workbook_refresh_just_completed", None)
     st.session_state.active_workbook_error = ""
     st.session_state.active_workbook_stale = False
@@ -640,7 +881,13 @@ def _render_workbook_ready_card() -> None:
     """Render the compact ready state for an active validated workbook."""
     source_type = st.session_state.get("active_workbook_source_type")
     restored = source_type == "firestore_snapshot"
-    source_label = "Restored from Firebase" if restored else "Loaded and validated"
+    local_preview = source_type == "local_link"
+    if restored:
+        source_label = "Restored from Firebase"
+    elif local_preview:
+        source_label = "Local preview · Not published"
+    else:
+        source_label = "Loaded and validated"
     with st.container(key="workbook_ready_card"):
         with st.expander(f"✅ Workbook Ready  ·  {source_label}", expanded=True):
             filename = st.session_state.get("active_workbook_name") or "Workbook filename unavailable"
@@ -657,14 +904,12 @@ def _render_workbook_ready_card() -> None:
                 "</div></div>",
                 unsafe_allow_html=True,
             )
-            refresh_identity_markup = (
-                f"<div class='cs-workbook-refresh-time'>Last refreshed by {html.escape(refreshed_by)}</div>"
-                if refreshed_by.casefold() not in {"", "team member"}
-                else "<div class='cs-workbook-refresh-time'>Last refreshed</div>"
+            _render_workbook_activity_history(
+                st.session_state.get("dev_snapshot_id") if ENABLE_DEV_FIRESTORE_SNAPSHOTS and restored else None,
+                refreshed_by if restored and refreshed_by.casefold() not in {"", "team member"} else "",
             )
             st.markdown(
-                refresh_identity_markup
-                + f"<div class='cs-workbook-refresh-time'>{html.escape(_timestamp_label(refreshed_at))}</div>"
+                f"<div class='cs-workbook-refresh-time'>{html.escape(_timestamp_label(refreshed_at))}</div>"
                 f"<div class='cs-workbook-save-time'>Last saved: "
                 f"{html.escape(_timestamp_label(saved_at))}</div>",
                 unsafe_allow_html=True,
@@ -871,7 +1116,7 @@ def _render_workbook_upload_panel(slot: object) -> tuple[object | None, object]:
                 )
                 if current_name:
                     st.caption("The current validated workbook remains active until the replacement succeeds.")
-                if ENABLE_LOCAL_WORKBOOK_DEMO:
+                if LOCAL_WORKBOOK_TEST_MODE:
                     linked = load_link()
                     if linked:
                         st.caption(f"Local synced workbook: **{linked.filename}**")
@@ -983,6 +1228,153 @@ def render_sidebar_navigation(page_names: list[str], *, firebase_employee: Fireb
                         st.session_state.firebase_force_signout = True
                         st.rerun()
     return current
+
+
+def _admin_private_mode_active(employee: FirebaseEmployee | None) -> bool:
+    """Return whether this verified Admin session selected its private counterpart."""
+    return bool(
+        employee is not None
+        and employee.role == "admin"
+        and st.session_state.get("admin_workbook_source") == "private"
+        and st.session_state.get("admin_workbook_owner_uid") == employee.uid
+    )
+
+
+def render_admin_workbook_control(
+    employee: FirebaseEmployee | None,
+) -> None:
+    """Render the Admin-only smart Original/Updated workbook switcher.
+
+    The control is intentionally rendered from Settings rather than the
+    persistent sidebar.  Its data path remains Admin-only and UID-scoped, but
+    ordinary dashboard navigation no longer presents a redundant sidebar
+    control.
+    """
+    if employee is None or employee.role != "admin":
+        return
+    with st.expander("Admin Workbook Control", expanded=False):
+        st.caption("This comparison is isolated to your verified Administrator session. It never changes the official shared workbook or publication history.")
+        current_source = st.session_state.get("admin_workbook_source", "published")
+        official_identity = identify_workbook(
+            st.session_state.get("active_workbook_name", ""),
+            st.session_state.get("active_workbook_id", ""),
+        )
+        private_snapshot = st.session_state.get("private_workbook_snapshot")
+        if private_snapshot is None and not st.session_state.get("private_workbook_checked"):
+            try:
+                private_snapshot = restore_private_dashboard_snapshot(owner_uid=employee.uid)
+                if private_snapshot is not None:
+                    st.session_state.private_workbook_snapshot = private_snapshot
+                    st.session_state.private_workbook_report = private_snapshot.report
+                    st.session_state.private_workbook_checksum = private_snapshot.source.source_checksum
+                    st.session_state.private_workbook_filename = private_snapshot.source.filename
+                    st.session_state.private_workbook_error = ""
+            except Exception:
+                LOGGER.exception("private_workbook.metadata_restore_failed owner_hash=%s", hashlib.sha256(employee.uid.encode()).hexdigest()[:12])
+                st.session_state.private_workbook_error = "The saved private workbook could not be inspected."
+            finally:
+                st.session_state.private_workbook_checked = True
+                private_snapshot = st.session_state.get("private_workbook_snapshot")
+
+        private_identity = identify_workbook(
+            private_snapshot.source.filename if private_snapshot is not None else st.session_state.get("private_workbook_filename", ""),
+            private_snapshot.source.source_checksum if private_snapshot is not None else st.session_state.get("private_workbook_checksum", ""),
+        )
+        current_identity = private_identity if current_source == "private" and private_snapshot is not None else official_identity
+        current_label = current_identity.display_name
+        st.markdown(f"**Currently viewing:** {current_label}")
+        if current_identity.checksum:
+            st.caption(f"Source checksum: {current_identity.checksum[:12]}…")
+
+        counterpart_source = "private" if current_source != "private" else "published"
+        counterpart_identity = available_counterpart(
+            current_identity,
+            current_source=current_source,
+            official=official_identity,
+            private=private_identity,
+        )
+        if counterpart_identity is not None:
+            target_label = counterpart_identity.display_name
+            if st.button(f"Switch to {target_label}", key="admin_workbook_switch", width="stretch"):
+                st.session_state.admin_workbook_source = counterpart_source
+                st.session_state.admin_workbook_owner_uid = employee.uid
+                st.rerun()
+        else:
+            expected_version = counterpart_version(current_identity.version)
+            expected_label = identify_workbook(expected_filename(expected_version), "").display_name
+            if current_identity.version == UNKNOWN_WORKBOOK_VERSION:
+                expected_label = "the other supported workbook version"
+            st.info(f"{expected_label} is not saved privately yet. Upload it once below to enable switching.")
+
+        # The owner UID is checked on every render. A manipulated session value
+        # cannot select another Admin's private namespace.
+        require_permission(employee, "manage_users")
+        if private_snapshot is not None:
+            st.caption(
+                f"{private_snapshot.source.filename} · checksum {private_snapshot.source.source_checksum[:12]}…"
+            )
+            st.caption(f"Prepared {_timestamp_label(private_snapshot.published_at.isoformat())}")
+            # Once the private counterpart exists, switching is immediate;
+            # do not show an upload control that could encourage an accidental
+            # replacement during ordinary comparison.
+            if counterpart_identity is not None:
+                if st.session_state.get("private_workbook_error"):
+                    st.error(st.session_state.private_workbook_error)
+                return
+        upload_version = counterpart_version(current_identity.version)
+        upload_label = expected_filename(upload_version)
+        private_upload = st.file_uploader(
+            f"Save {upload_label} privately" if counterpart_identity is None else "Replace saved private counterpart",
+            type=["xlsx"],
+            key="admin_private_workbook_uploader",
+            help="The validated counterpart is stored only under your verified Firebase UID.",
+        )
+        if private_upload is None:
+            if st.session_state.get("private_workbook_error"):
+                st.error(st.session_state.private_workbook_error)
+            return
+
+        upload_bytes = private_upload.getvalue()
+        upload_id = workbook_content_id(upload_bytes)
+        if upload_id == st.session_state.get("private_workbook_checksum") and private_snapshot is not None:
+            return
+        try:
+            uploaded_identity = identify_workbook(private_upload.name, upload_id)
+            if upload_version != UNKNOWN_WORKBOOK_VERSION and uploaded_identity.version != upload_version:
+                raise ValueError(f"Please upload {expected_filename(upload_version)} as the private counterpart.")
+            if uploaded_identity.version == UNKNOWN_WORKBOOK_VERSION:
+                raise ValueError("The uploaded file is not one of the supported Original or Updated Packout Analysis workbooks.")
+            private_report = cached_workbook_report(upload_bytes, upload_id, REPORT_SCHEMA_VERSION)
+            if not has_verified_inventory(private_report):
+                raise ValueError("No verified inventory rows were found in the private workbook.")
+            private_namespace = private_snapshot_namespace(employee.uid)
+            prior_version = active_snapshot_version(namespace=private_namespace)
+            private_snapshot = publish_private_dashboard_snapshot(
+                private_report,
+                SnapshotSource(
+                    workbook_id=f"{private_namespace}:{upload_id[:24]}",
+                    filename=private_upload.name,
+                    source_version=upload_id,
+                    source_checksum=upload_id,
+                    publisher_uid=employee.uid,
+                    publisher_display_name=employee.display_name,
+                    publisher_email=employee.email,
+                    publisher_role=employee.role,
+                ),
+                owner_uid=employee.uid,
+                expected_active_version=prior_version,
+            )
+            st.session_state.private_workbook_snapshot = private_snapshot
+            st.session_state.private_workbook_report = private_report
+            st.session_state.private_workbook_checksum = upload_id
+            st.session_state.private_workbook_filename = private_upload.name
+            st.session_state.private_workbook_checked = True
+            st.session_state.private_workbook_error = ""
+            st.rerun()
+        except Exception as exc:
+            LOGGER.exception("private_workbook.load_failed uid_hash=%s", hashlib.sha256(employee.uid.encode()).hexdigest()[:12])
+            st.session_state.private_workbook_error = str(exc) if isinstance(exc, ValueError) else "The private workbook could not be validated or saved. The previous private dataset remains active."
+            st.error(st.session_state.private_workbook_error)
 
 
 def render_kpi_cards(stored: float | None, demand: float | None, balance: float | None, unavailable_label: str) -> None:
@@ -1440,7 +1832,7 @@ def apply_weather_unit_preference() -> None:
     st.session_state.weather_unit = "celsius" if selected == "Celsius" else "fahrenheit"
 
 
-def render_top_header(firebase_employee: FirebaseEmployee | None = None) -> tuple[object | None, object]:
+def render_top_header(firebase_employee: FirebaseEmployee | None = None, *, private_mode_active: bool = False) -> tuple[object | None, object]:
     """Render the compact header, weather card, and workbook status/uploader."""
     greeting, date, clock = get_welcome(st.session_state.timezone, _refresh_first_name(firebase_employee))
     if "weather_location" not in st.session_state:
@@ -1529,7 +1921,10 @@ def render_top_header(firebase_employee: FirebaseEmployee | None = None) -> tupl
                         unsafe_allow_html=True,
                     )
                 upload_panel_slot = st.empty()
-                uploaded, upload_content_slot = _render_workbook_upload_panel(upload_panel_slot)
+                if private_mode_active:
+                    uploaded, upload_content_slot = None, upload_panel_slot
+                else:
+                    uploaded, upload_content_slot = _render_workbook_upload_panel(upload_panel_slot)
     return uploaded, upload_content_slot
 
 
@@ -1769,19 +2164,68 @@ if FIREBASE_AUTH_CONFIG.enabled:
         # during the authenticated run.
         auth_panel_slot.empty()
 
-if ENABLE_LOCAL_WORKBOOK_DEMO:
+# Private workbook state is scoped to the currently verified Admin UID.  Any
+# account switch or non-Admin session returns to the official published source
+# and drops only the in-memory private reference; the Firestore-owned private
+# namespace remains intact for its rightful Admin.
+if firebase_employee is not None and firebase_employee.role == "admin":
+    if st.session_state.get("admin_workbook_owner_uid") != firebase_employee.uid:
+        st.session_state.admin_workbook_owner_uid = firebase_employee.uid
+        st.session_state.admin_workbook_source = "published"
+        st.session_state.pop("admin_workbook_source_choice", None)
+        st.session_state.pop("private_workbook_report", None)
+        st.session_state.pop("private_workbook_snapshot", None)
+        st.session_state.pop("private_workbook_checksum", None)
+        st.session_state.pop("private_workbook_checked", None)
+    st.session_state.setdefault("admin_workbook_source", "published")
+else:
+    st.session_state.admin_workbook_source = "published"
+    st.session_state.pop("admin_workbook_source_choice", None)
+    st.session_state.pop("admin_workbook_owner_uid", None)
+    st.session_state.pop("private_workbook_report", None)
+    st.session_state.pop("private_workbook_snapshot", None)
+    st.session_state.pop("private_workbook_checksum", None)
+    st.session_state.pop("private_workbook_checked", None)
+
+private_mode_active = _admin_private_mode_active(firebase_employee)
+
+# A local-link report is valid only inside the explicit developer testing
+# mode.  If that mode is disabled (the normal employee path), discard the
+# in-memory local preview so Firebase restoration can proceed instead of
+# silently selecting a different workbook.
+if not LOCAL_WORKBOOK_TEST_MODE and st.session_state.get("active_workbook_source_type") == "local_link":
+    for _local_key in (
+        "active_workbook_report",
+        "active_workbook_name",
+        "active_workbook_id",
+        "active_workbook_source_type",
+        "active_workbook_content",
+        "active_workbook_path",
+        "active_workbook_last_refresh",
+        "active_workbook_last_saved",
+        "active_workbook_stale",
+        "local_link_loaded_path",
+        "local_link_pending",
+    ):
+        st.session_state.pop(_local_key, None)
+
+if LOCAL_WORKBOOK_TEST_MODE:
     saved_local_link = load_link()
     if saved_local_link:
         # Keep the reference in session state, but do not trust it as loaded
         # data until the file is read and validated in this process.
         st.session_state.active_workbook_path = saved_local_link.path
-previous_report = st.session_state.get("active_workbook_report")
+previous_report = None if private_mode_active else st.session_state.get("active_workbook_report")
 previous_name = st.session_state.get("active_workbook_name")
 previous_content = st.session_state.get("active_workbook_content")
+shared_restore_needed = (
+    (not private_mode_active and previous_report is None)
+    or (private_mode_active and st.session_state.get("active_workbook_report") is None)
+)
 workbook_report = None
 load_error = None
 uploaded = None
-refresh_clicked = bool(st.session_state.pop("local_refresh_requested", False)) if ENABLE_LOCAL_WORKBOOK_DEMO else False
+refresh_clicked = bool(st.session_state.pop("local_refresh_requested", False)) if LOCAL_WORKBOOK_TEST_MODE else False
 reload_saved_data_requested = bool(st.session_state.pop("reload_saved_data_requested", False))
 
 def _activate_restored_snapshot(restored_snapshot, *, refreshed_at: str | None = None) -> None:
@@ -1804,6 +2248,10 @@ def _activate_restored_snapshot(restored_snapshot, *, refreshed_at: str | None =
     st.session_state.dev_snapshot_saved_notice = ""
     st.session_state.dev_snapshot_publisher_name = restored_snapshot.source.publisher_display_name or ""
     st.session_state.workbook_replace_open = False
+    st.session_state.workbook_activity_expanded = False
+    st.session_state.workbook_activity_loaded_key = ""
+    st.session_state.workbook_activity_records = []
+    st.session_state.workbook_activity_error = ""
 
 
 def _apply_shared_refresh_metadata(snapshot_id: str) -> None:
@@ -1831,7 +2279,7 @@ def _apply_shared_refresh_metadata(snapshot_id: str) -> None:
 # Restore the saved snapshot before rendering the hero upload component.  This
 # lets the first render choose exactly one state (ready card or native uploader)
 # instead of briefly mounting the uploader and replacing it later in the run.
-if ENABLE_DEV_FIRESTORE_SNAPSHOTS and not refresh_clicked and not reload_saved_data_requested and previous_report is None:
+if ENABLE_DEV_FIRESTORE_SNAPSHOTS and not refresh_clicked and not reload_saved_data_requested and shared_restore_needed:
     snapshot_restore_started = perf_counter()
     try:
         restored_snapshot = restore_dashboard_snapshot(namespace=DEV_SNAPSHOT_NAMESPACE)
@@ -1857,13 +2305,42 @@ if ENABLE_DEV_FIRESTORE_SNAPSHOTS and not refresh_clicked and not reload_saved_d
         )
         st.session_state.dev_snapshot_restore_error = str(exc)
 
+if private_mode_active and st.session_state.get("private_workbook_report") is None:
+    private_restore_started = perf_counter()
+    try:
+        private_snapshot = restore_private_dashboard_snapshot(owner_uid=firebase_employee.uid)
+        if private_snapshot is not None:
+            st.session_state.private_workbook_snapshot = private_snapshot
+            st.session_state.private_workbook_report = private_snapshot.report
+            st.session_state.private_workbook_checksum = private_snapshot.source.source_checksum
+            st.session_state.private_workbook_filename = private_snapshot.source.filename
+            st.session_state.private_workbook_error = ""
+            LOGGER.info(
+                "private_workbook.restore_success owner_hash=%s snapshot_id=%s elapsed_ms=%.1f",
+                hashlib.sha256(firebase_employee.uid.encode()).hexdigest()[:12],
+                private_snapshot.snapshot_id,
+                (perf_counter() - private_restore_started) * 1000,
+            )
+    except Exception:
+        LOGGER.exception(
+            "private_workbook.restore_failed owner_hash=%s elapsed_ms=%.1f",
+            hashlib.sha256(firebase_employee.uid.encode()).hexdigest()[:12],
+            (perf_counter() - private_restore_started) * 1000,
+        )
+        st.session_state.private_workbook_error = "Your saved private workbook could not be restored. Switch to the shared workbook or upload the counterpart again."
+    finally:
+        st.session_state.private_workbook_checked = True
+
+if private_mode_active:
+    workbook_report = st.session_state.get("private_workbook_report")
+
 upload_panel_started_ready = bool(
     st.session_state.get("active_workbook_name")
     and st.session_state.get("active_workbook_source_type")
     and st.session_state.get("active_workbook_report") is not None
     and not st.session_state.get("workbook_replace_open", False)
 )
-uploaded, upload_content_slot = render_top_header(firebase_employee)
+uploaded, upload_content_slot = render_top_header(firebase_employee, private_mode_active=private_mode_active)
 
 # A requested saved-data refresh is intentionally performed after the hero has
 # rendered once, so the user sees the compact "Refreshing..." state before the
@@ -1933,10 +2410,15 @@ def parse_and_activate(
     path: Path | None = None,
     file_stat: object | None = None,
     force_refresh: bool = False,
+    publish_snapshot: bool = True,
 ):
-    publisher = firebase_employee
+    # Resolve the publisher from the server-side verified session at the exact
+    # publication boundary.  The render-time employee object can be stale after
+    # a token expiry/sign-out; never let that object silently produce an
+    # unattributed publication when Firebase auth is enabled.
+    publisher = session_employee(st.session_state) if FIREBASE_AUTH_CONFIG.enabled else None
     if FIREBASE_AUTH_CONFIG.enabled:
-        require_permission(publisher, "publish_workbook")
+        publisher = require_permission(publisher, "publish_workbook")
     content_id = workbook_content_id(content)
     if force_refresh:
         # Explicit refresh means "reprocess the latest saved source";
@@ -1957,7 +2439,14 @@ def parse_and_activate(
     # A validated replacement returns the compact ready state. Failed
     # replacements leave this flag set so the native uploader remains open.
     st.session_state.workbook_replace_open = False
-    if ENABLE_DEV_FIRESTORE_SNAPSHOTS:
+    # A local-linked workbook is a read-only preview.  It must never advance
+    # the shared Firebase pointer or create a publication-history record.
+    may_publish_snapshot = should_publish_snapshot(
+        snapshots_enabled=ENABLE_DEV_FIRESTORE_SNAPSHOTS,
+        source_type=source_type,
+        publish_requested=publish_snapshot,
+    )
+    if may_publish_snapshot:
         snapshot_started = perf_counter()
         try:
             LOGGER.info(
@@ -1976,6 +2465,8 @@ def parse_and_activate(
                     source_checksum=content_id,
                     publisher_uid=publisher.uid if publisher is not None else None,
                     publisher_display_name=publisher.display_name if publisher is not None else None,
+                    publisher_email=publisher.email if publisher is not None else None,
+                    publisher_role=publisher.role if publisher is not None else None,
                 ),
                 namespace=DEV_SNAPSHOT_NAMESPACE,
                 expected_active_version=prior_snapshot_version,
@@ -1989,6 +2480,7 @@ def parse_and_activate(
             st.session_state.dev_snapshot_restore_error = ""
             st.session_state.dev_snapshot_saved_notice = published.published_at.isoformat()
             st.session_state.dev_snapshot_publisher_name = published.source.publisher_display_name or ""
+            st.session_state.active_workbook_last_refreshed_by = _refresh_first_name(publisher) or ""
             LOGGER.info(
                 "dashboard_snapshot.publish_success namespace=%s snapshot_id=%s frames=%d rows=%d elapsed_ms=%.1f",
                 DEV_SNAPSHOT_NAMESPACE,
@@ -2007,10 +2499,20 @@ def parse_and_activate(
             )
             st.session_state.dev_snapshot_publish_error = str(exc)
             st.session_state.dev_snapshot_saved_notice = ""
+    elif source_type == "local_link":
+        # Keep stale Firebase UI metadata from making a local preview look
+        # published.  This changes only session-state presentation; it does
+        # not touch the shared snapshot or its active pointer.
+        st.session_state.dev_snapshot_id = ""
+        st.session_state.dev_snapshot_published_at = ""
+        st.session_state.dev_snapshot_saved_notice = ""
+        st.session_state.dev_snapshot_publish_error = ""
+        st.session_state.dev_snapshot_restore_error = ""
+        st.session_state.dev_snapshot_publisher_name = ""
     return report
 
 
-if ENABLE_LOCAL_WORKBOOK_DEMO and st.session_state.get("active_workbook_path"):
+if LOCAL_WORKBOOK_TEST_MODE and st.session_state.get("active_workbook_path"):
     local_path = st.session_state.get("active_workbook_path")
     local_path_pending = bool(st.session_state.pop("local_link_pending", False))
     local_path_loaded = st.session_state.get("local_link_loaded_path")
@@ -2025,6 +2527,7 @@ if ENABLE_LOCAL_WORKBOOK_DEMO and st.session_state.get("active_workbook_path"):
                 path=linked_path,
                 file_stat=linked_stat,
                 force_refresh=True,
+                publish_snapshot=False,
             )
             st.session_state.local_link_loaded_path = str(linked_path)
             st.session_state.local_link_picker_error = ""
@@ -2056,6 +2559,7 @@ if refresh_clicked and st.session_state.get("active_workbook_path"):
                 path=refresh_path_obj,
                 file_stat=refresh_stat,
                 force_refresh=True,
+                publish_snapshot=False,
             )
             refresh_status.update(label="Updating visualizations")
             LOGGER.info("excel.stage Updating visualizations path=%s", refresh_path)
@@ -2153,6 +2657,7 @@ active_source = st.session_state.get("active_workbook_source_type", "")
 # replace its content with the ready card once a validated source is known.
 if (
     workbook_report is not None
+    and not private_mode_active
     and active_source in {"upload", "local_link", "firestore_snapshot"}
     and not load_error
     and not upload_panel_started_ready
@@ -2166,7 +2671,7 @@ if load_error:
         filename=getattr(uploaded, "name", None),
         retained_previous=previous_report is not None,
     )
-elif workbook_report is not None and active_source in {"upload", "local_link"}:
+elif workbook_report is not None and not private_mode_active and active_source in {"upload", "local_link"}:
     primary_sheet = workbook_report.preferred_sheet or workbook_report.semantic_sheets.get("inventory")
     primary_frame = workbook_report.frames.get(primary_sheet) if primary_sheet else None
     loaded_records = verified_record_count(primary_frame) if primary_frame is not None else 0
@@ -2189,40 +2694,57 @@ if ENABLE_DEV_FIRESTORE_SNAPSHOTS:
 # Sidebar navigation callbacks update this value before the rerun begins. Use
 # it to suppress analysis-only controls while Settings is being rendered,
 # without changing the selected worksheet or any calculations.
-settings_page_active = st.session_state.get("sidebar_page", "Executive Overview") == "Settings"
+current_sidebar_page = st.session_state.get("sidebar_page", "Executive Overview")
+settings_page_active = current_sidebar_page == "Settings"
+x_blocking_page_active = current_sidebar_page == "X-Blocking Analysis"
+# The worksheet picker was display-only and never participated in validated
+# source selection. Remove stale widget state from sessions upgraded in place.
+st.session_state.pop("primary_inventory_worksheet", None)
 data_preparation_started = perf_counter()
+shared_inventory_diagnostics: dict[str, Any] = {"warnings": []}
 
 if workbook_report is None:
-    df = demo_data()
-    source_name, source_sheet, source_status = "Demonstration data", "demo_data", "Demonstration data"
+    if private_mode_active:
+        df = pd.DataFrame(columns=["product", "variety", "classification", "size", "stored_lbs", "forecast_demand_lbs", "planned_sales_lbs", "year", "week", "reporting_date"])
+        source_name, source_sheet, source_status = "Private Testing", "private_workbook", "Private workbook not loaded"
+    elif not LOCAL_WORKBOOK_TEST_MODE and (FIREBASE_AUTH_REQUIRED or FIREBASE_AUTH_CONFIG.enabled):
+        # In the authenticated employee path, an absent Firebase snapshot is
+        # a recovery state, not permission to fall back to demo or local-file
+        # data. The upload panel above remains available only to an authorized
+        # Publisher/Admin.
+        df = pd.DataFrame(columns=["product", "variety", "classification", "size", "stored_lbs", "forecast_demand_lbs", "planned_sales_lbs", "year", "week", "reporting_date"])
+        source_name, source_sheet, source_status = (
+            "No published workbook",
+            "firebase_snapshot",
+            "No active published Firebase snapshot",
+        )
+        st.warning(
+            "No active published workbook is available. An authorized Publisher or Administrator can upload a workbook to restore the dashboard."
+        )
+    else:
+        df = demo_data()
+        source_name, source_sheet, source_status = "Demonstration data", "demo_data", "Demonstration data"
 else:
-    source_name = st.session_state.get("active_workbook_name") or previous_name or "Loaded workbook"
-    inventory_sheets = [
-        sheet for sheet, item in workbook_report.sheet_reports.items()
-        if item.semantic == "inventory" and sheet in workbook_report.frames
-    ]
-    sheet_options = inventory_sheets or list(workbook_report.frames)
-    if sheet_options:
-        preferred_sheet = workbook_report.preferred_sheet if workbook_report.preferred_sheet in sheet_options else sheet_options[0]
-        selected_sheet = st.session_state.get("primary_inventory_worksheet", preferred_sheet)
-        if selected_sheet not in sheet_options:
-            selected_sheet = preferred_sheet
-        st.session_state.primary_inventory_worksheet = selected_sheet
-        if not settings_page_active:
-            selected_sheet = st.selectbox(
-                "Primary inventory worksheet",
-                sheet_options,
-                index=sheet_options.index(selected_sheet),
-                key="primary_inventory_worksheet",
-            )
-    else:
-        selected_sheet = ""
-    if selected_sheet and selected_sheet in workbook_report.frames:
-        df = normalize_frame(workbook_report.frames[selected_sheet])
-        source_sheet, source_status = selected_sheet, "Verified workbook data"
-    else:
-        df = pd.DataFrame(columns=["product", "variety", "classification", "size", "packaging_type", "units", "stored_lbs", "forecast_demand_lbs", "year", "week", "reporting_date"])
-        source_sheet, source_status = None, "No verified inventory worksheet"
+    private_snapshot = st.session_state.get("private_workbook_snapshot") if private_mode_active else None
+    source_name = (
+        private_snapshot.source.filename
+        if private_snapshot is not None
+        else st.session_state.get("active_workbook_name") or previous_name or "Loaded workbook"
+    )
+    # Executive Overview, Inventory Mix, and Product Breakdown share one
+    # reconciled inventory population instead of silently depending on the
+    # selected Current Week Model sheet.
+    df, shared_inventory_diagnostics = build_shared_inventory_dataset(workbook_report)
+    source_sheet = "Private Testing · Shared normalized inventory" if private_mode_active else "Shared normalized inventory"
+    source_status = (
+        "Private Testing · verified Admin dataset"
+        if private_mode_active and not df.empty
+        else "No private workbook loaded"
+        if private_mode_active
+        else "Verified workbook data"
+        if not df.empty
+        else "No compatible verified inventory worksheet"
+    )
 
 active_source = st.session_state.get("active_workbook_source_type", "")
 if workbook_report is not None:
@@ -2231,9 +2753,9 @@ if workbook_report is not None:
         if st.session_state.get("active_workbook_stale"):
             source_status = "Uploaded snapshot · showing last successful update"
     elif active_source == "local_link":
-        source_status = "Local workbook · verified data"
+        source_status = "Local workbook preview · verified data · not published"
         if st.session_state.get("active_workbook_stale"):
-            source_status = "Local workbook · showing last successful update"
+            source_status = "Local workbook preview · showing last successful update · not published"
     elif active_source == "firestore_snapshot":
         source_status = "Firebase development snapshot · verified data"
 timeline_filter_frame = None
@@ -2379,6 +2901,125 @@ if purchasing_view_available:
 navigation_pages.append("Data Explorer & Quality")
 active_page = render_sidebar_navigation(navigation_pages, firebase_employee=firebase_employee)
 
+
+def _source_lineage_period(frame: pd.DataFrame | None) -> str:
+    """Return a compact period summary without inferring missing dates."""
+    if frame is None or frame.empty:
+        return "No verified records"
+    if "source_period" in frame:
+        values = [str(value).strip() for value in frame["source_period"].dropna().unique() if str(value).strip()]
+        if values:
+            return "; ".join(values[:2])
+    states = []
+    if "inventory_state" in frame:
+        states = sorted({str(value).strip() for value in frame["inventory_state"].dropna() if str(value).strip()})
+    dates = pd.to_datetime(frame.get("reporting_date"), errors="coerce") if "reporting_date" in frame else pd.Series(dtype="datetime64[ns]")
+    if dates.notna().any():
+        start = dates.min().strftime("%b %d, %Y")
+        end = dates.max().strftime("%b %d, %Y")
+        period = start if start == end else f"{start} – {end}"
+    elif "year" in frame and "week" in frame:
+        pairs = frame[["year", "week"]].dropna().drop_duplicates()
+        period = f"{len(pairs)} reporting year/week period(s)"
+    else:
+        period = "Reporting period not supplied"
+    return f"{', '.join(states)} · {period}" if states else period
+
+
+def _source_lineage_states(frame: pd.DataFrame | None) -> str:
+    if frame is None or frame.empty or "inventory_state" not in frame:
+        return "Status not supplied"
+    states = sorted({str(value).strip() for value in frame["inventory_state"].dropna() if str(value).strip()})
+    return ", ".join(states) if states else "Status not supplied"
+
+
+def _source_lineage_kind(source_type: str) -> str:
+    return {
+        "firestore_snapshot": "Published shared Firebase snapshot",
+        "local_link": "Private/local workbook preview (not published)",
+        "upload": "Locally uploaded workbook",
+        "demo": "Demonstration data",
+    }.get(source_type, "Active local workbook report")
+
+
+def render_data_source_transparency(
+    page_name: str,
+    report: Any,
+    normalized_frame: pd.DataFrame | None,
+    source_name: str,
+    source_type: str,
+) -> None:
+    """Render read-only, page-specific workbook lineage without source controls."""
+    supported_pages = {
+        "Executive Overview", "Inventory Timeline", "Product Breakdown",
+        "X-Blocking Analysis", "Harvest & Sales", "Data Explorer & Quality",
+    }
+    if page_name not in supported_pages:
+        return
+    with st.expander("Where does this data come from?", expanded=False):
+        if report is None:
+            st.caption("No verified workbook is active. This page is using demonstration or unavailable data.")
+            return
+        filename = source_name or st.session_state.get("active_workbook_name") or "Workbook filename unavailable"
+        version_id = str(getattr(report, "content_id", "") or st.session_state.get("active_workbook_id", "") or "")
+        identity = identify_workbook(filename, version_id)
+        version_label = identity.display_name if identity.version != UNKNOWN_WORKBOOK_VERSION else filename
+        source_kind = _source_lineage_kind(source_type)
+        st.markdown(f"**Master workbook:** Country Sweet Master Packout Analysis")
+        st.markdown(f"**Active workbook version:** {version_label}")
+        st.markdown(f"**Source:** {filename} · {source_kind}")
+
+        page_sources: dict[str, list[tuple[str, str]]] = {
+            "Executive Overview": [
+                ("Shared normalized inventory", "Starting inventory, planned sales, contribution margin, and next four weeks' planned sales"),
+                ("inventory_timeline", "Current versus projected inventory chart; Actual and Forecast balances"),
+            ],
+            "Inventory Timeline": [("inventory_timeline", "Weekly inventory timeline and Actual/Forecast balances")],
+            "Product Breakdown": [("Shared normalized inventory", "Variety and size totals after verified normalization")],
+            "X-Blocking Analysis": [
+                ("inventory_timeline", "Forecast balances and Actual/Forecast reporting periods"),
+                ("sales_source", "Matching planned demand by reporting year/week"),
+                ("harvest_sales", "Workbook harvest and sales context for the outlook"),
+                ("prices_source", "Reference prices used by the scenario context"),
+                ("pp_price_target_source", "Contribution/pricing context when available"),
+            ],
+            "Harvest & Sales": [("harvest_sales", "Harvest, planned sales, and packout source series")],
+            "Data Explorer & Quality": [(str(key), "Parsed worksheet view") for key in getattr(report, "semantic_sheets", {})],
+        }
+        records = page_sources.get(page_name, [])
+        for semantic, purpose in records:
+            if semantic == "Shared normalized inventory":
+                frame = normalized_frame
+                sheet_name = "Shared normalized inventory"
+                if frame is not None and "source_sheet" in frame:
+                    source_names = sorted({str(value).strip() for value in frame["source_sheet"].dropna() if str(value).strip()})
+                    actual_sources = ", ".join(source_names) if source_names else "Source not verified"
+                else:
+                    actual_sources = "Source not verified"
+                detail = f"derived from: {actual_sources}"
+            else:
+                sheet_name = str(getattr(report, "semantic_sheets", {}).get(semantic) or "")
+                frame = getattr(report, "frames", {}).get(sheet_name) if sheet_name else None
+                detail = sheet_name or "Source not verified"
+            if frame is None or frame.empty:
+                st.markdown(f"- **{purpose}:** `{detail}` · **Unavailable**")
+                continue
+            states = _source_lineage_states(frame)
+            period_detail = _source_lineage_period(frame)
+            st.markdown(f"- **{purpose}:** `{detail}` · {states} · {period_detail}")
+
+        if page_name == "X-Blocking Analysis":
+            st.caption("Eligibility and transfer coverage remain conservative; positive organic inventory is not treated as transferable without verified commitments and restrictions.")
+
+
+render_data_source_transparency(
+    active_page,
+    workbook_report,
+    df,
+    source_name,
+    active_source,
+)
+
 # This warning belongs only to pages that actually render the shared
 # inventory-filter dataset. X-Blocking and Settings use independent layouts
 # and must not inherit a contradictory warning from the primary worksheet.
@@ -2428,11 +3069,17 @@ if workbook_report:
             st.dataframe(report_to_frame(workbook_report), width="stretch", hide_index=True)
             st.caption(f"Deferred worksheets: {len(workbook_report.deferred_sheets)}. They are not opened or converted until explicitly requested.")
             st.dataframe(timings_to_frame(workbook_report), width="stretch", hide_index=True)
-if not settings_page_active and workbook_report is not None and source_sheet == workbook_report.semantic_sheets.get("inventory") and not filtered.empty:
+if (
+    not settings_page_active
+    and not x_blocking_page_active
+    and workbook_report is not None
+    and source_sheet.endswith("Shared normalized inventory")
+    and not filtered.empty
+):
     model_week = ", ".join(options(filtered, "week")) or "selected week"
     contribution = pd.to_numeric(filtered.get("contribution_margin"), errors="coerce").sum(min_count=1) if "contribution_margin" in filtered else None
     upcoming = pd.to_numeric(filtered.get("upcoming_demand_lbs"), errors="coerce").sum(min_count=1) if "upcoming_demand_lbs" in filtered else None
-    st.caption(f"Current Week Model supplied totals · Week {model_week}")
+    st.caption(f"Shared inventory totals · Week {model_week}")
     cm_col, upcoming_col = st.columns(2)
     with cm_col:
         with st.container(key="contribution_metric"):
@@ -2507,6 +3154,140 @@ def source_frame_for(semantic: str, measures: list[str]) -> tuple[str | None, pd
         if any(measure in frame and frame[measure].notna().any() for measure in measures):
             return source_sheet, frame
     return None, None
+
+
+def _mark_radar_size_selection_changed() -> None:
+    """Request one full rerun after a size checkbox changes the heatmap rows."""
+    st.session_state.x_blocking_radar_explorer_selection_dirty = True
+
+
+@st.fragment(key="radar_product_explorer")
+def _render_radar_product_explorer(
+    radar_display_all: pd.DataFrame,
+    radar_mode: str,
+    workbook_version_id: str = "",
+    radar_data_key: str = "",
+) -> pd.DataFrame:
+    """Render one shared variety → size explorer across both classifications."""
+    classification_hierarchy = _cached_radar_hierarchy(
+        radar_display_all,
+        workbook_version_id,
+        f"{radar_data_key}:{radar_mode}",
+    )
+    # The explorer is intentionally classification-neutral.  Build its
+    # dimensions from the union of the normalized Conventional and Organic
+    # rows so organic-only and conventional-only products remain selectable.
+    radar_hierarchy: dict[str, list[str]] = {}
+    for varieties in classification_hierarchy.values():
+        for variety, sizes in varieties.items():
+            merged_sizes = set(radar_hierarchy.get(str(variety), []))
+            merged_sizes.update(str(size) for size in sizes)
+            radar_hierarchy[str(variety)] = sorted(merged_sizes, key=str.casefold)
+    radar_hierarchy = dict(sorted(radar_hierarchy.items(), key=lambda item: item[0].casefold()))
+    hierarchy_signature = "|".join(
+        f"{variety}:{','.join(sizes)}"
+        for variety, sizes in radar_hierarchy.items()
+    )
+    hierarchy_key = (
+        f"{st.session_state.get('active_workbook_id') or 'workbook-unidentified'}::"
+        f"variety-size-v2::{hierarchy_signature}"
+    )
+    if st.session_state.get("x_blocking_radar_hierarchy_key") != hierarchy_key:
+        first_variety = next(iter(radar_hierarchy), None)
+        default_varieties = [first_variety] if first_variety else []
+        default_sizes = [f"{first_variety}::{radar_hierarchy[first_variety][0]}"] if first_variety and radar_hierarchy[first_variety] else []
+        st.session_state.x_blocking_radar_hierarchy_key = hierarchy_key
+        st.session_state.x_blocking_radar_expanded_varieties = default_varieties
+        st.session_state.x_blocking_radar_selected_sizes = default_sizes
+
+    # Retire the old classification-specific explorer state.  The current
+    # keys are shared variety/size values, so both modes use the same picks.
+    st.session_state.pop("x_blocking_radar_explorer_classification", None)
+
+    selected_variety_keys = {
+        str(value).split("::")[-1]
+        for value in st.session_state.get("x_blocking_radar_expanded_varieties", [])
+        if str(value)
+    }
+    selected_size_keys = set()
+    for value in st.session_state.get("x_blocking_radar_selected_sizes", []):
+        parts = str(value).split("::")
+        if len(parts) >= 2:
+            selected_size_keys.add("::".join(parts[-2:]))
+    st.session_state.x_blocking_radar_expanded_varieties = sorted(selected_variety_keys)
+    st.session_state.x_blocking_radar_selected_sizes = sorted(selected_size_keys)
+
+    def widget_key(prefix: str, value: str) -> str:
+        digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:12]
+        return f"x_blocking_radar_explorer_{prefix}_{digest}"
+
+    def toggle_variety(value: str) -> None:
+        values = set(st.session_state.get("x_blocking_radar_expanded_varieties", []))
+        if value in values:
+            values.remove(value)
+        else:
+            values.add(value)
+        st.session_state.x_blocking_radar_expanded_varieties = sorted(values)
+
+    with st.container(key="x_blocking_radar_hierarchy"):
+        st.markdown("**Product Explorer**")
+        for variety, sizes in radar_hierarchy.items():
+            variety_key = variety
+            marker = "▾" if variety_key in selected_variety_keys else "▸"
+            # Use the full compact explorer column.  The former nested 70/30
+            # columns left an empty trailing spacer and truncated variety
+            # labels before the radar began.
+            if st.button(
+                f"{marker}  {variety} · {len(sizes)} sizes",
+                key=widget_key("variety", variety_key),
+                width="stretch",
+            ):
+                toggle_variety(variety_key)
+                # Refresh only this fragment so the arrow and size list
+                # reflect the new expansion state without rerunning the
+                # workbook/dashboard or rebuilding the parent heatmap.
+                st.rerun(scope="fragment")
+            if variety_key not in selected_variety_keys:
+                continue
+            for size in sizes:
+                size_key = f"{variety}::{size}"
+                checkbox_key = widget_key("size", size_key)
+                if checkbox_key not in st.session_state:
+                    st.session_state[checkbox_key] = size_key in selected_size_keys
+                checked = st.checkbox(
+                    size,
+                    key=checkbox_key,
+                    help="Show weekly inventory details for this size.",
+                    on_change=_mark_radar_size_selection_changed,
+                )
+                if checked:
+                    selected_size_keys.add(size_key)
+                else:
+                    selected_size_keys.discard(size_key)
+        st.session_state.x_blocking_radar_selected_sizes = sorted(selected_size_keys)
+
+    # Variety expansion/collapse stays inside this fragment. A size change,
+    # however, changes the heatmap rows and therefore needs one app rerun so
+    # the parent radar can consume the new selection.
+    if st.session_state.pop("x_blocking_radar_explorer_selection_dirty", False):
+        st.rerun()
+
+    expanded_row_keys: set[str] = set()
+    for size_key in selected_size_keys:
+        parts = size_key.split("::", 1)
+        if len(parts) != 2:
+            continue
+        variety, size = parts
+        matching = radar_display_all[
+            radar_display_all["variety"].astype("string").eq(variety)
+            & radar_display_all["size"].astype("string").eq(size)
+        ]
+        expanded_row_keys.update(matching["row_key"].astype(str).tolist())
+
+    return radar_display_all[
+        radar_display_all["row_key"].astype(str).isin(expanded_row_keys)
+    ].copy()
+
 
 
 def render_team_management(admin: FirebaseEmployee | None) -> None:
@@ -2698,13 +3479,17 @@ if active_page == "Settings":
     )
     st.caption("The header updates after you apply a location or change units.")
     st.caption("Additional customization options will be introduced in a future update.")
+    render_admin_workbook_control(firebase_employee)
     render_team_management(firebase_employee)
 
 if active_page == "X-Blocking Analysis":
     st.subheader("X-Blocking Analysis")
+    # Retire state left by the removed full-season secondary radar.  The
+    # primary windowed radar owns all current selection and navigation state.
+    st.session_state.pop("x_blocking_show_detailed_season", None)
     st.write(
         "Compare workbook-supplied organic and conventional inventory with the matching planned-demand period. "
-        "This view does not determine whether any organic pounds are eligible for conversion."
+        "The decision pathway remains conservative when organic eligibility, commitments, or restrictions are not verified."
     )
     if workbook_report is None:
         st.info("Upload and successfully validate a workbook to inspect X-blocking-related inventory and demand.")
@@ -2719,74 +3504,547 @@ if active_page == "X-Blocking Analysis":
             if periods.empty:
                 st.warning("No ACTUAL or FORECAST periods were detected in Forecasted Inventory Levels.")
             else:
-                st.markdown("#### Comparison filters")
-                period_labels = periods["selection_label"].tolist()
+                # The Product Explorer and radar timeline are the single source
+                # of truth for X-Blocking selections.  Keep a safe period
+                # fallback until the radar establishes its visible window.
                 actual_indices = [index for index, state in enumerate(periods["state"].tolist()) if state == "Actual"]
                 default_period_index = actual_indices[-1] if actual_indices else 0
-                selected_period_label = st.selectbox(
-                    "Reporting week",
-                    period_labels,
-                    index=default_period_index,
-                    key="x_blocking_reporting_week",
+                selected_period = periods.iloc[default_period_index].copy()
+                # Retire widget state from the retired controls so a
+                # stale browser session cannot silently reintroduce those
+                # controls or influence downstream calculations.
+                for _legacy_key in ("x_blocking_reporting_week", "x_blocking_variety", "x_blocking_size"):
+                    st.session_state.pop(_legacy_key, None)
+
+                st.markdown("#### Seasonal Shortage Radar")
+                previous_window_size = int(
+                    st.session_state.get("x_blocking_radar_committed_window_size", 10) or 10
                 )
-                selected_period = periods.loc[periods["selection_label"] == selected_period_label].iloc[0]
-                # X-Blocking options are anchored to the verified inventory
-                # timeline.  Harvest/sales may contain products that have no
-                # matching inventory balance (for example process-only rows),
-                # so using those frames to populate controls would offer
-                # selections that cannot produce an inventory comparison.
-                x_option_frame = timeline_frame
-                if "classification" in timeline_frame:
-                    organic_options = timeline_frame[
-                        timeline_frame["classification"].astype("string").str.casefold().eq("organic")
-                    ]
-                    if not organic_options.empty:
-                        x_option_frame = organic_options
-                variety_values, variety_source_values = standardized_dimension_options(
-                    (x_option_frame,), "variety"
+                threshold_default = int(st.session_state.get(AMBER_THRESHOLD_KEY, 200_000) or 200_000)
+                if AMBER_THRESHOLD_TEXT_KEY not in st.session_state:
+                    st.session_state[AMBER_THRESHOLD_TEXT_KEY] = f"{threshold_default:,}"
+                # The explorer keeps a readable desktop width for variety
+                # labels; the previous large Streamlit gutter was the actual
+                # source of the wasted space.  A small gutter recovers that
+                # width for the radar without truncating explorer controls.
+                explorer_col, radar_col = st.columns([0.28, 0.72], gap="small", vertical_alignment="top")
+                with radar_col:
+                    # All radar display settings share one compact row.  The
+                    # existing widget keys and calculation inputs are unchanged.
+                    with st.container(key="x_blocking_radar_combined_controls"):
+                        threshold_control, weeks_control, comparison_control = st.columns(
+                            [1.05, 1.25, 1.05], gap="small", vertical_alignment="bottom"
+                        )
+                        with threshold_control:
+                            with st.container(key="x_blocking_amber_threshold_control"):
+                                threshold_input, threshold_minus, threshold_plus = st.columns(
+                                    [1.55, 0.28, 0.28], gap="small", vertical_alignment="bottom"
+                                )
+                                with threshold_input:
+                                    st.text_input(
+                                        "Amber warning threshold (lbs)",
+                                        key=AMBER_THRESHOLD_TEXT_KEY,
+                                        on_change=_sync_amber_threshold_from_text,
+                                        help="Configure this approved operating threshold; it is not inferred from the workbook or the mockup.",
+                                    )
+                                with threshold_minus:
+                                    st.button(
+                                        "−",
+                                        key="x_blocking_amber_threshold_decrement",
+                                        help="Decrease threshold by 10,000 lbs",
+                                        on_click=_adjust_amber_threshold,
+                                        args=(-10_000,),
+                                    )
+                                with threshold_plus:
+                                    st.button(
+                                        "+",
+                                        key="x_blocking_amber_threshold_increment",
+                                        help="Increase threshold by 10,000 lbs",
+                                        on_click=_adjust_amber_threshold,
+                                        args=(10_000,),
+                                    )
+                            amber_threshold_error = st.session_state.get(AMBER_THRESHOLD_ERROR_KEY, "")
+                            if amber_threshold_error:
+                                st.caption(amber_threshold_error)
+                        with weeks_control:
+                            selected_window_size = st.segmented_control(
+                                "Weeks Visible",
+                                options=[8, 10, 12],
+                                default=previous_window_size if previous_window_size in {8, 10, 12} else 10,
+                                key="x_blocking_radar_window_size",
+                                format_func=lambda value: f"{value} weeks",
+                                width="content",
+                                help="Keep the heatmap readable by showing a manageable week window. Use Previous/Next to move through the season.",
+                            )
+                        with comparison_control:
+                            radar_mode = st.segmented_control(
+                                "Comparison View",
+                                options=["Grouped by Classification", "Paired Comparison"],
+                                default="Paired Comparison",
+                                key="x_blocking_radar_mode",
+                                format_func=lambda value: "Grouped" if value == "Grouped by Classification" else "Paired",
+                                width="content",
+                            ) or "Paired Comparison"
+                amber_threshold = int(st.session_state.get(AMBER_THRESHOLD_KEY, threshold_default) or 0)
+                active_workbook_id = str(st.session_state.get("active_workbook_id") or "").strip()
+                report_content_id = str(getattr(workbook_report, "content_id", "") or "").strip()
+                radar_workbook_id = active_workbook_id or report_content_id
+                if active_workbook_id and report_content_id and active_workbook_id != report_content_id:
+                    radar_workbook_id = f"{active_workbook_id}:{report_content_id}"
+                radar_workbook_id = radar_workbook_id or str(
+                    st.session_state.get("active_workbook_name") or "workbook-unidentified"
                 )
-                size_values, size_source_values = standardized_dimension_options(
-                    (x_option_frame,), "size"
+                # Build the cached full-season matrix once for the active
+                # workbook.  Product Explorer selections are applied to the
+                # rendered rows below, after its fragment has reconciled the
+                # current variety/size state.
+                selected_varieties: list[str] = []
+                selected_sizes: list[str] = []
+                radar_selected_varieties: tuple[str, ...] = ()
+                radar_selected_sizes: tuple[str, ...] = ()
+                radar_classifications = ("Conventional", "Organic")
+                radar_data_key = _radar_cache_key(
+                    radar_workbook_id,
+                    radar_selected_varieties,
+                    radar_selected_sizes,
+                    radar_classifications,
+                    amber_threshold,
                 )
-                with st.container(key="x_blocking_filter_controls"):
-                    x_filter_left, x_filter_right = st.columns(2, gap="small")
-                    with x_filter_left:
-                        with st.container(key="x_filter_tile_variety"):
+                radar_started = perf_counter()
+                radar_cells, radar_periods, radar_diagnostics = _cached_shortage_radar_cells(
+                    timeline_frame,
+                    radar_workbook_id,
+                    REPORT_SCHEMA_VERSION,
+                    radar_selected_varieties,
+                    radar_selected_sizes,
+                    radar_classifications,
+                    amber_threshold,
+                )
+                LOGGER.info(
+                    "radar.stage cells workbook=%s rows=%d periods=%d elapsed_ms=%.1f",
+                    radar_workbook_id[:16],
+                    len(radar_cells),
+                    len(radar_periods),
+                    (perf_counter() - radar_started) * 1000,
+                )
+                if radar_cells.empty:
+                    st.info(
+                        "No verified seasonal inventory rows match the current variety and size filters. "
+                        "Missing workbook values remain unavailable rather than being shown as zero."
+                    )
+                else:
+                    display_started = perf_counter()
+                    radar_display_all = _cached_radar_display_rows(
+                        radar_cells,
+                        radar_workbook_id,
+                        radar_data_key,
+                        str(radar_mode),
+                    )
+                    LOGGER.info(
+                        "radar.stage rows workbook=%s rows=%d elapsed_ms=%.1f",
+                        radar_workbook_id[:16],
+                        len(radar_display_all),
+                        (perf_counter() - display_started) * 1000,
+                    )
+                    with explorer_col:
+                        radar_display_all_expanded = _render_radar_product_explorer(
+                            radar_display_all,
+                            str(radar_mode),
+                            radar_workbook_id,
+                            radar_data_key,
+                        )
+                    selected_varieties = sorted(
+                        {
+                            str(value)
+                            for value in radar_display_all_expanded.get("variety", pd.Series(dtype="string")).dropna().tolist()
+                        },
+                        key=str.casefold,
+                    )
+                    selected_sizes = sorted(
+                        {
+                            str(value)
+                            for value in radar_display_all_expanded.get("size", pd.Series(dtype="string")).dropna().tolist()
+                        },
+                        key=str.casefold,
+                    )
+                    # An explicitly empty explorer selection must remain empty
+                    # for the summary calculations; an empty filter list means
+                    # "all" to the shared comparison helper.
+                    if not selected_varieties:
+                        selected_varieties = ["__no_product_selection__"]
+                    if not selected_sizes:
+                        selected_sizes = ["__no_product_selection__"]
+                    with radar_col:
+                        with st.container(key="x_blocking_radar_heading_row"):
+                            radar_heading, radar_legend = st.columns(
+                                [1.0, 2.2], gap="small", vertical_alignment="center"
+                            )
+                            with radar_heading:
+                                st.markdown("**Seasonal Shortage Radar**")
+                            with radar_legend:
+                                st.markdown(
+                                    "<div class='cs-x-radar-legend'>"
+                                    "<span><i class='cs-x-radar-dot cs-x-radar-dot--healthy'></i>Healthy</span>"
+                                    "<span><i class='cs-x-radar-dot cs-x-radar-dot--warning'></i>Approaching threshold</span>"
+                                    "<span><i class='cs-x-radar-dot cs-x-radar-dot--shortage'></i>Projected shortage</span>"
+                                    "<span><i class='cs-x-radar-dot cs-x-radar-dot--missing'></i>Unavailable</span>"
+                                    "</div>",
+                                    unsafe_allow_html=True,
+                                )
+                        period_frame = radar_periods.copy()
+                        period_frame["month_key"] = pd.to_datetime(period_frame["reporting_date"], errors="coerce").dt.strftime("%Y-%m").fillna("month-unavailable")
+                        period_frame["period_id"] = period_frame["selection_key"]
+                        period_frame = period_frame.sort_values("_sort_key", kind="stable").reset_index(drop=True)
+                        # Navigation keys must match the IDs in the rendered radar
+                        # matrix. Normalize them once so the final window cannot
+                        # become an empty slice after a Streamlit rerun.
+                        period_ids = [
+                            str(value)
+                            for value in period_frame["period_id"].tolist()
+                            if pd.notna(value)
+                        ]
+                        if not period_ids:
+                            st.info("No usable reporting weeks are available for the selected workbook.")
+                        else:
+                            window_size = int(selected_window_size or 10)
+                            if window_size not in {8, 10, 12}:
+                                window_size = 10
+                            _, _, max_start, window_size = radar_window_bounds(
+                                len(period_ids), int(window_size), 0
+                            )
+                            selected_period_index = period_frame.index[period_frame["period_id"].eq(selected_period["selection_key"])].tolist()
+                            selected_period_index = selected_period_index[0] if selected_period_index else 0
+                            current_period = current_reporting_period_target(
+                                period_frame,
+                                timezone_name="America/Los_Angeles",
+                            )
+                            current_index = max(0, min(int(current_period.get("index", 0)), max(0, len(period_ids) - 1)))
+                            fallback_start = max(0, min(selected_period_index - int(window_size // 2), max_start))
+                            if current_period.get("status") == "after_latest":
+                                default_start = max_start
+                            elif current_period.get("status") == "missing_period_dates":
+                                default_start = fallback_start
+                            else:
+                                default_start = min(current_index, max_start)
+                            timeline_key = radar_timeline_key(
+                                st.session_state.get("active_workbook_id"),
+                                period_ids,
+                            )
+                            if st.session_state.get("x_blocking_radar_timeline_key") != timeline_key:
+                                st.session_state.x_blocking_radar_timeline_key = timeline_key
+                                st.session_state.x_blocking_radar_window_start = default_start
+                                st.session_state.x_blocking_radar_window_anchor_status = str(current_period.get("status"))
+                            elif window_size != previous_window_size:
+                                prior_start = int(st.session_state.get("x_blocking_radar_window_start", default_start) or 0)
+                                prior_anchor = prior_start + max(0, previous_window_size // 2)
+                                st.session_state.x_blocking_radar_window_start = prior_anchor - int(window_size // 2)
+                            st.session_state.x_blocking_radar_committed_window_size = window_size
+                            window_start, window_end, max_start, window_size = radar_window_bounds(
+                                len(period_ids),
+                                window_size,
+                                st.session_state.get("x_blocking_radar_window_start", default_start),
+                            )
+                            with st.container(key="x_blocking_radar_navigation"):
+                                nav_previous, nav_current, nav_next = st.columns(3, gap="small", vertical_alignment="center")
+                                with nav_previous:
+                                    with st.container(key="x_blocking_radar_nav_previous"):
+                                        if st.button("← Previous Weeks", key="x_blocking_radar_previous", disabled=window_start <= 0, width="stretch"):
+                                            window_start, window_end, _, _ = radar_window_bounds(
+                                                len(period_ids), window_size, window_start - window_size
+                                            )
+                                with nav_current:
+                                    with st.container(key="x_blocking_radar_nav_current"):
+                                        if st.button(":material/calendar_today: Current Week", key="x_blocking_radar_current", type="primary", width="stretch"):
+                                            centered_start = current_index - int(window_size // 2)
+                                            window_start, window_end, _, _ = radar_window_bounds(
+                                                len(period_ids), window_size, centered_start
+                                            )
+                                with nav_next:
+                                    with st.container(key="x_blocking_radar_nav_next"):
+                                        if st.button("Next Weeks →", key="x_blocking_radar_next", disabled=window_start >= max_start, width="stretch"):
+                                            window_start, window_end, _, _ = radar_window_bounds(
+                                                len(period_ids), window_size, window_start + window_size
+                                            )
+                            first_period = period_frame.iloc[window_start]
+                            last_period = period_frame.iloc[min(window_start + int(window_size) - 1, len(period_frame) - 1)]
                             st.markdown(
-                                f"<div class='cs-filter-control-label'>{dashboard_icon('sprout', size=26)}<strong>Organic variety</strong></div>",
+                                f"<div class='cs-x-radar-window-label'><strong>{first_period['selection_label']}</strong> → <strong>{last_period['selection_label']}</strong></div>",
                                 unsafe_allow_html=True,
                             )
-                            selected_variety_labels = st.multiselect(
-                                "Organic variety",
-                                variety_values,
-                                key="x_blocking_variety",
-                                placeholder="All varieties",
-                                label_visibility="collapsed",
-                            )
-                    with x_filter_right:
-                        with st.container(key="x_filter_tile_size"):
-                            st.markdown(
-                                f"<div class='cs-filter-control-label'>{dashboard_icon('scaling', size=26)}<strong>Size</strong></div>",
-                                unsafe_allow_html=True,
-                            )
-                            selected_size_labels = st.multiselect(
-                                "Size",
-                                size_values,
-                                key="x_blocking_size",
-                                placeholder="All sizes",
-                                label_visibility="collapsed",
-                            )
-                selected_varieties = [
-                    raw_value
-                    for display_label in selected_variety_labels
-                    for raw_value in variety_source_values.get(display_label, [display_label])
-                ]
-                selected_sizes = [
-                    raw_value
-                    for display_label in selected_size_labels
-                    for raw_value in size_source_values.get(display_label, [display_label])
-                ]
-                horizon_values = organic_horizon_options(timeline_frame, selected_period)
+                            if current_period.get("status") == "after_latest":
+                                st.caption("The workbook has no reporting period for today; showing its latest available window.")
+                            elif current_period.get("status") == "before_earliest":
+                                st.caption("The workbook starts after today; showing its earliest available window.")
+                            elif current_period.get("status") == "missing_period_dates":
+                                st.caption("Workbook reporting dates are unavailable; using the existing safe timeline fallback.")
+                            st.session_state.x_blocking_radar_window_start = window_start
+                            # The first visible period is the analysis period
+                            # used by the downstream comparison and pathway.
+                            # Navigation therefore replaces the removed week
+                            # dropdown without introducing a second selector.
+                            selected_period = period_frame.iloc[window_start].copy()
+                            visible_period_ids = period_ids[window_start:window_end]
+                            radar_display_all_expanded["period_id"] = radar_display_all_expanded["period_id"].astype("string")
+                            radar_display = radar_display_all_expanded[radar_display_all_expanded["period_id"].isin(visible_period_ids)].copy()
+                            if radar_display.empty and not radar_display_all_expanded.empty:
+                                # If a source frame supplied mixed period-id types,
+                                # recover from the actual displayable IDs and clamp
+                                # to their final valid window instead of rendering
+                                # a blank chart.
+                                available_period_ids = (
+                                    radar_display_all_expanded[["period_id", "_sort_key"]]
+                                    .dropna(subset=["period_id"])
+                                    .assign(period_id=lambda frame: frame["period_id"].astype(str))
+                                    .sort_values("_sort_key", kind="stable")["period_id"]
+                                    .drop_duplicates()
+                                    .tolist()
+                                )
+                                window_start, window_end, max_start, window_size = radar_window_bounds(
+                                    len(available_period_ids), window_size, window_start
+                                )
+                                visible_period_ids = available_period_ids[window_start:window_end]
+                                radar_display = radar_display_all_expanded[
+                                    radar_display_all_expanded["period_id"].astype(str).isin(visible_period_ids)
+                                ].copy()
+                                st.session_state.x_blocking_radar_window_start = window_start
+                            stored_selection = st.session_state.get("x_blocking_selected_cell")
+                            if isinstance(stored_selection, dict):
+                                stored_row_key = str(stored_selection.get("row_key") or "")
+                                stored_period_id = str(stored_selection.get("period_id") or "")
+                                stored_version = str(stored_selection.get("workbook_version_id") or "")
+                                selection_match = radar_display_all_expanded[
+                                    radar_display_all_expanded["row_key"].astype(str).eq(stored_row_key)
+                                    & radar_display_all_expanded["period_id"].astype(str).eq(stored_period_id)
+                                ]
+                                if stored_version and stored_version != radar_workbook_id:
+                                    st.session_state.pop("x_blocking_selected_cell", None)
+                                    stored_selection = None
+                                elif selection_match.empty:
+                                    # Product Explorer or workbook changes can
+                                    # invalidate a prior selection.  Never show
+                                    # its values against a different dataset.
+                                    st.session_state.pop("x_blocking_selected_cell", None)
+                                    stored_selection = None
+                                elif not stored_version:
+                                    # Migrate selections created by the
+                                    # monthly attention buttons before the
+                                    # version-scoped record was introduced.
+                                    stored_selection = {
+                                        **stored_selection,
+                                        "workbook_version_id": radar_workbook_id,
+                                    }
+                                    st.session_state.x_blocking_selected_cell = stored_selection
+
+                            def _selection_record(row: pd.Series) -> dict[str, object]:
+                                reporting_date = pd.to_datetime(row.get("reporting_date"), errors="coerce")
+                                year_value = pd.to_numeric(row.get("year"), errors="coerce")
+                                week_value = pd.to_numeric(row.get("week"), errors="coerce")
+                                balance_value = pd.to_numeric(row.get("inventory_lbs"), errors="coerce")
+                                return {
+                                    "workbook_version_id": radar_workbook_id,
+                                    "row_key": str(row.get("row_key") or ""),
+                                    "period_id": str(row.get("period_id") or ""),
+                                    "variety": str(row.get("variety") or ""),
+                                    "size": str(row.get("size") or ""),
+                                    "classification": str(row.get("classification") or ""),
+                                    "year": int(year_value) if pd.notna(year_value) else None,
+                                    "week": int(week_value) if pd.notna(week_value) else None,
+                                    "reporting_date": reporting_date.date().isoformat() if pd.notna(reporting_date) else None,
+                                    "inventory_lbs": float(balance_value) if pd.notna(balance_value) else None,
+                                    "status": str(row.get("status") or "missing"),
+                                }
+
+                            selected_for_figure = st.session_state.get("x_blocking_selected_cell") or {}
+                            selected_visible = radar_display[
+                                radar_display["row_key"].astype(str).eq(str(selected_for_figure.get("row_key") or ""))
+                                & radar_display["period_id"].astype(str).eq(str(selected_for_figure.get("period_id") or ""))
+                            ]
+                            selected_figure_row_key = str(selected_for_figure.get("row_key") or "") if not selected_visible.empty else ""
+                            selected_figure_period_id = str(selected_for_figure.get("period_id") or "") if not selected_visible.empty else ""
+                            if radar_display.empty:
+                                st.info("Expand a size group above to show its weekly inventory details.")
+                                radar_state = None
+                            else:
+                                visible_period_key = tuple(
+                                    [
+                                        *(f"period:{value}" for value in visible_period_ids),
+                                        *(f"row:{value}" for value in sorted(radar_display["row_key"].astype(str).unique())),
+                                    ]
+                                )
+                                visible_figure_key = _radar_cache_key(
+                                    radar_workbook_id,
+                                    radar_selected_varieties,
+                                    radar_selected_sizes,
+                                    radar_classifications,
+                                    amber_threshold,
+                                    str(radar_mode),
+                                    visible_period_key,
+                                )
+                                figure_started = perf_counter()
+                                radar_figure = _cached_shortage_radar_figure(
+                                    radar_display,
+                                    radar_workbook_id,
+                                    visible_figure_key,
+                                    RADAR_RENDER_VERSION,
+                                    selected_figure_row_key,
+                                    selected_figure_period_id,
+                                )
+                                LOGGER.info(
+                                    "radar.stage figure workbook=%s visible_weeks=%d visible_rows=%d elapsed_ms=%.1f",
+                                    radar_workbook_id[:16],
+                                    len(visible_period_ids),
+                                    radar_display["row_key"].nunique(),
+                                    (perf_counter() - figure_started) * 1000,
+                                )
+                                radar_state = st.plotly_chart(
+                                    radar_figure,
+                                    width="stretch",
+                                    theme=None,
+                                    key="x_blocking_shortage_radar",
+                                    on_select="rerun",
+                                    selection_mode="points",
+                                    config={"displaylogo": False, "responsive": True},
+                                )
+                                clicked_point = selected_radar_point(radar_state)
+                                if clicked_point:
+                                    clicked_match = radar_display_all_expanded[
+                                        radar_display_all_expanded["row_key"].astype(str).eq(str(clicked_point.get("row_key") or ""))
+                                        & radar_display_all_expanded["period_id"].astype(str).eq(str(clicked_point.get("period_id") or ""))
+                                    ]
+                                    if not clicked_match.empty:
+                                        clicked_selection = _selection_record(clicked_match.iloc[0])
+                                        if clicked_selection != st.session_state.get("x_blocking_selected_cell"):
+                                            st.session_state.x_blocking_selected_cell = clicked_selection
+                                            # The event payload is available only
+                                            # after the chart renders. Rerun once
+                                            # so the same figure can draw its
+                                            # selected-cell outline and the
+                                            # detail panel reads the resolved row.
+                                            st.rerun()
+                        selected_cell_key = st.session_state.get("x_blocking_selected_cell") or {}
+                        selected_decision = None
+                        selected_cells = radar_display_all_expanded[
+                            radar_display_all_expanded["row_key"].astype(str).eq(str(selected_cell_key.get("row_key") or ""))
+                            & radar_display_all_expanded["period_id"].astype(str).eq(str(selected_cell_key.get("period_id") or ""))
+                        ]
+                        selection_outside_window = (
+                            not selected_cells.empty
+                            and str(selected_cell_key.get("period_id") or "") not in {str(value) for value in visible_period_ids}
+                        )
+                        if selected_cells.empty:
+                            selected_cells = radar_display[radar_display["period_id"].eq(selected_period["selection_key"])].head(1)
+                        if selected_cells.empty:
+                            selected_cells = radar_display.head(1)
+                        if not selected_cells.empty:
+                            selected_cell = selected_cells.iloc[0]
+                            resolved_selection = _selection_record(selected_cell)
+                            if not isinstance(st.session_state.get("x_blocking_selected_cell"), dict) or not selection_outside_window:
+                                st.session_state.x_blocking_selected_cell = resolved_selection
+                            selected_balance = pd.to_numeric(selected_cell.get("inventory_lbs"), errors="coerce")
+                            selected_status = str(selected_cell.get("status") or "missing")
+                            selected_balance_label = "Unavailable" if pd.isna(selected_balance) else f"{float(selected_balance):,.0f} lbs"
+                            with st.expander("Selected Shortage Detail + X-Blocking Decision Pathway", expanded=True):
+                                detail_columns = st.columns(4, gap="small")
+                                with detail_columns[0]:
+                                    st.metric("Selected product", f"{selected_cell['variety']} · {selected_cell['size']}")
+                                with detail_columns[1]:
+                                    st.metric("Classification", str(selected_cell["classification"]))
+                                with detail_columns[2]:
+                                    st.metric("Reporting period", str(selected_cell["period_label"]))
+                                with detail_columns[3]:
+                                    st.metric("Forecast balance", selected_balance_label)
+                                if selected_status == "shortage" and pd.notna(selected_balance):
+                                    st.error(f"Projected shortage: {abs(float(selected_balance)):,.0f} lbs")
+                                elif selected_status == "missing":
+                                    st.info("Forecast balance unavailable for this workbook period.")
+                                elif selected_status == "warning":
+                                    st.warning("Positive balance is approaching the configured amber threshold.")
+                                else:
+                                    st.success("Positive forecast balance; this product is not projected to be short.")
+                                if selection_outside_window:
+                                    st.caption("Selected period is outside the visible radar window. Use Previous/Next weeks to bring it into view.")
+                                decision = _cached_x_blocking_decision(
+                                    radar_display_all,
+                                    radar_workbook_id,
+                                    f"{radar_data_key}:{radar_mode}",
+                                    str(selected_cell["row_key"]),
+                                    str(selected_cell["period_id"]),
+                                )
+                                selected_decision = decision
+                                st.markdown("#### X-Blocking Decision Pathway")
+                                pathway_columns = st.columns(3, gap="small")
+                                conventional_shortage = decision.get("conventional_shortage_lbs")
+                                shortage_label = "Pending calculation" if conventional_shortage is None else "No projected shortage" if conventional_shortage <= 0 else f"{conventional_shortage:,.0f} lbs"
+                                with pathway_columns[0]:
+                                    st.markdown("**1 · Conventional shortage**")
+                                    st.metric("Projected shortage", shortage_label)
+                                eligible_supply = decision.get("eligible_organic_lbs")
+                                eligible_label = f"{eligible_supply:,.0f} lbs" if eligible_supply is not None else decision.get("eligibility_status", "Eligibility review needed")
+                                with pathway_columns[1]:
+                                    st.markdown("**2 · Eligible organic supply**")
+                                    st.metric("Available for review", eligible_label)
+                                proposed_transfer = decision.get("proposed_transfer_lbs")
+                                after_label = "No transfer required" if proposed_transfer is None and conventional_shortage == 0 else "Pending calculation" if proposed_transfer is None else f"{proposed_transfer:,.0f} lbs"
+                                with pathway_columns[2]:
+                                    st.markdown("**3 · After X-blocking**")
+                                    st.metric("Proposed feasible transfer", after_label)
+                                if decision.get("eligibility_status") != "Verified eligible supply":
+                                    st.info("Eligibility review needed: positive organic inventory is not treated as transferable supply without verified commitment and restriction data.")
+                                elif proposed_transfer is not None:
+                                    outcome_columns = st.columns(3, gap="small")
+                                    with outcome_columns[0]:
+                                        st.metric("Shortage covered", f"{decision['covered_shortage_lbs']:,.0f} lbs")
+                                    with outcome_columns[1]:
+                                        st.metric("Remaining uncovered shortage", f"{decision['remaining_shortage_lbs']:,.0f} lbs")
+                                    with outcome_columns[2]:
+                                        st.metric("Remaining eligible surplus", f"{decision['remaining_surplus_lbs']:,.0f} lbs")
+
+                    if radar_diagnostics.get("unclassified_rows"):
+                        st.caption(
+                            f"{radar_diagnostics['unclassified_rows']:,} workbook row(s) without a verified Organic/Conventional classification are shown as unavailable and excluded from the radar."
+                        )
+                # One clicked radar cell is the authoritative context for all
+                # downstream X-Blocking panels.  This prevents the lower
+                # comparison, outlook, price, and scenario controls from
+                # silently reverting to the first visible period or to a
+                # multi-product explorer aggregate.
+                analysis_context = selected_radar_context(
+                    periods,
+                    st.session_state.get("x_blocking_selected_cell") or selected_cell_key,
+                    selected_period,
+                    selected_varieties,
+                    selected_sizes,
+                )
+                analysis_period = analysis_context["period"]
+                analysis_varieties = analysis_context["varieties"]
+                analysis_sizes = analysis_context["sizes"]
+                # Keep the clicked cell's exact context visible above the
+                # downstream analyses so it is clear that every panel below
+                # is scoped to the same workbook version, product, and week.
+                active_radar_selection = analysis_context.get("selection")
+                if analysis_context.get("selection_active") and isinstance(active_radar_selection, dict):
+                    selected_period_label = str(
+                        analysis_period.get("selection_label")
+                        or analysis_period.get("label")
+                        or analysis_period.get("selection_key")
+                        or ""
+                    )
+                    st.caption(
+                        "Selected radar context · "
+                        f"{active_radar_selection.get('variety', '—')} · "
+                        f"{active_radar_selection.get('size', '—')} | "
+                        f"{active_radar_selection.get('classification', '—')} | "
+                        f"{selected_period_label}"
+                    )
+                if selected_decision is None and analysis_context.get("selection"):
+                    selected_decision = _cached_x_blocking_decision(
+                        radar_display_all,
+                        radar_workbook_id,
+                        f"{radar_data_key}:{radar_mode}",
+                        str(analysis_context["selection"].get("row_key") or ""),
+                        str(analysis_context["selection"].get("period_id") or ""),
+                    )
+                horizon_values = organic_horizon_options(timeline_frame, analysis_period)
                 selected_horizon = st.selectbox(
                     "Planning horizon",
                     horizon_values or ["1 week"],
@@ -2795,14 +4053,13 @@ if active_page == "X-Blocking Analysis":
                 comparison, comparison_meta = build_comparison(
                     timeline_frame,
                     sales_frame,
-                    selected_period,
-                    selected_varieties,
-                    selected_sizes,
+                    analysis_period,
+                    analysis_varieties,
+                    analysis_sizes,
                 )
                 if comparison.empty:
-                    st.info("No verified inventory rows match the selected reporting week, variety, and size filters.")
+                    st.info("No verified inventory rows match the selected radar period and Product Explorer selections.")
                 else:
-                    inventory_measure = f"{selected_period['state']} inventory"
                     card_data = {}
                     for classification, label in (("Organic", "Organic"), ("Conventional", "Conventional")):
                         selected_class = comparison[
@@ -2817,10 +4074,10 @@ if active_page == "X-Blocking Analysis":
                         return f"{float(value):,.0f} lbs"
 
                     summary_cards = [
-                        (f"Organic {selected_period['state']} inventory", card_data["Organic inventory"]),
-                        (f"Organic planned demand · Week {int(selected_period['week'])}", card_data["Organic demand"]),
-                        (f"Conventional {selected_period['state']} inventory", card_data["Conventional inventory"]),
-                        (f"Conventional planned demand · Week {int(selected_period['week'])}", card_data["Conventional demand"]),
+                        (f"Organic {analysis_period['state']} inventory", card_data["Organic inventory"]),
+                        (f"Organic planned demand · Week {int(analysis_period['week'])}", card_data["Organic demand"]),
+                        (f"Conventional {analysis_period['state']} inventory", card_data["Conventional inventory"]),
+                        (f"Conventional planned demand · Week {int(analysis_period['week'])}", card_data["Conventional demand"]),
                     ]
                     summary_columns = st.columns(4, gap="small")
                     for column, (label, value) in zip(summary_columns, summary_cards):
@@ -2849,32 +4106,15 @@ if active_page == "X-Blocking Analysis":
                             "x_blocking_classification_comparison",
                             "Organic and conventional inventory comparison",
                         )
-                    detail_columns = [
-                        column for column in ["product", "variety", "size", "classification", "inventory_lbs", "demand_lbs"]
-                        if column in comparison
-                    ]
-                    detail_table = comparison[detail_columns].rename(
-                        columns={
-                            "product": "Product",
-                            "variety": "Variety",
-                            "size": "Size",
-                            "classification": "Classification",
-                            "inventory_lbs": f"{inventory_measure.title()} (lbs)",
-                            "demand_lbs": "Planned demand (lbs)",
-                        }
-                    ).copy()
-                    for numeric_column in [column for column in detail_table.columns if column.endswith("(lbs)")]:
-                        detail_table[numeric_column] = detail_table[numeric_column].map(display_lbs)
-                    st.dataframe(detail_table, width="stretch", hide_index=True)
                     # Keep the workbook reconciliation calculation active for
-                    # internal diagnostics, but do not expose its developer
+                    # internal diagnostics without exposing a redundant product
                     # table in the everyday X-Blocking interface.
                     _reconciliation = reconciliation_report(
                         timeline_frame,
                         sales_frame,
-                        selected_period,
-                        selected_varieties,
-                        selected_sizes,
+                        analysis_period,
+                        analysis_varieties,
+                        analysis_sizes,
                     )
                     if comparison["classification"].astype("string").str.casefold().eq("unclassified").any():
                         st.warning("Some rows do not have a verified organic/conventional classification and are not included in the classification columns.")
@@ -2883,10 +4123,10 @@ if active_page == "X-Blocking Analysis":
                         timeline_frame,
                         harvest_frame,
                         sales_frame,
-                        selected_period,
+                        analysis_period,
                         selected_horizon,
-                        selected_varieties,
-                        selected_sizes,
+                        analysis_varieties,
+                        analysis_sizes,
                     )
                     outlook_periods = outlook["future_periods"]
                     if outlook_periods.empty:
@@ -2911,8 +4151,8 @@ if active_page == "X-Blocking Analysis":
                     financial_status = pricing_assessment(workbook_report)
                     price_comparison = reference_price_comparison(
                         workbook_report,
-                        selected_varieties,
-                        selected_sizes,
+                        analysis_varieties,
+                        analysis_sizes,
                     )
                     if price_comparison.get("paired"):
                         price_columns = st.columns(3, gap="small")
@@ -2925,20 +4165,58 @@ if active_page == "X-Blocking Analysis":
                                 "Conventional − organic price difference",
                                 f"${price_comparison['gross_sales_difference_per_lb']:,.4f} / lb",
                             )
-                        verified_organic_inventory = (
+                        st.caption(
+                            f"Reference prices for {analysis_varieties[0]} · {analysis_sizes[0]} from {price_comparison.get('source', 'Prices')} · {price_comparison.get('period', 'period not supplied')}; not asserted as realized selected-week prices."
+                        )
+                        organic_inventory_ceiling = (
                             int(max(0.0, float(organic_inventory)))
                             if organic_inventory is not None and pd.notna(organic_inventory)
                             else 0
                         )
+                        verified_eligible_supply = (
+                            int(max(0.0, float(selected_decision.get("eligible_organic_lbs"))))
+                            if isinstance(selected_decision, dict)
+                            and selected_decision.get("eligible_organic_lbs") is not None
+                            else None
+                        )
+                        conventional_shortage = (
+                            float(selected_decision.get("conventional_shortage_lbs"))
+                            if isinstance(selected_decision, dict)
+                            and selected_decision.get("conventional_shortage_lbs") is not None
+                            else None
+                        )
+                        # A verified eligibility ceiling is authoritative.  If
+                        # eligibility is not available, keep the scenario
+                        # exploratory and visibly label it rather than calling
+                        # all positive organic inventory transferable.
+                        eligible_ceiling = (
+                            verified_eligible_supply
+                            if verified_eligible_supply is not None
+                            else organic_inventory_ceiling
+                        )
+                        if conventional_shortage is not None:
+                            eligible_ceiling = min(
+                                eligible_ceiling,
+                                int(max(conventional_shortage, 0.0)),
+                            )
                         previous_quantity = int(
                             st.session_state.get(X_BLOCKING_SCENARIO_QUANTITY_KEY, 0) or 0
                         )
-                        quantity_was_reduced = previous_quantity > verified_organic_inventory
+                        quantity_was_reduced = previous_quantity > eligible_ceiling
                         scenario_quantity = min(
                             max(previous_quantity, 0),
-                            verified_organic_inventory,
+                            eligible_ceiling,
                         )
-                        slider_maximum = (verified_organic_inventory // 100) * 100
+                        scenario_disabled = eligible_ceiling <= 0
+                        if scenario_disabled:
+                            slider_maximum = 1
+                            slider_step = 1
+                        elif eligible_ceiling < 100:
+                            slider_maximum = eligible_ceiling
+                            slider_step = 1
+                        else:
+                            slider_maximum = (eligible_ceiling // 100) * 100
+                            slider_step = 100
                         slider_position = min(
                             slider_maximum,
                             int(round(scenario_quantity / 100.0) * 100),
@@ -2951,22 +4229,28 @@ if active_page == "X-Blocking Analysis":
                                 f"The previous scenario amount exceeded the verified organic inventory ceiling; "
                                 f"it was reduced to {scenario_quantity:,} lbs."
                             )
+                        if verified_eligible_supply is None:
+                            st.caption("Exploratory scenario range only; organic transfer eligibility is not verified for this product and week.")
+                        elif conventional_shortage is not None and conventional_shortage <= 0:
+                            st.caption("No conventional shortage is projected for this selected week, so no transfer quantity is available.")
                         st.slider(
                             "Organic pounds considered for X-blocking",
                             min_value=0,
                             max_value=slider_maximum,
-                            step=100,
+                            step=slider_step,
                             key=X_BLOCKING_SCENARIO_SLIDER_KEY,
                             on_change=_sync_x_blocking_from_slider,
+                            disabled=scenario_disabled,
                         )
                         st.number_input(
                             "Exact organic pounds",
                             min_value=0,
-                            max_value=verified_organic_inventory,
+                            max_value=max(1, eligible_ceiling),
                             step=1,
                             format="%d",
                             key=X_BLOCKING_SCENARIO_EXACT_KEY,
                             on_change=_sync_x_blocking_from_exact_input,
+                            disabled=scenario_disabled,
                         )
                         scenario_pounds = int(
                             st.session_state.get(X_BLOCKING_SCENARIO_QUANTITY_KEY, 0) or 0
@@ -2977,6 +4261,11 @@ if active_page == "X-Blocking Analysis":
                             else scenario_pounds * float(price_comparison["gross_sales_difference_per_lb"])
                         )
                         st.metric("Hypothetical gross sales value difference", f"${hypothetical_difference:,.2f}")
+                        if conventional_shortage is not None:
+                            st.metric(
+                                "Remaining conventional shortage after scenario",
+                                f"{max(conventional_shortage - min(scenario_pounds, max(conventional_shortage, 0)), 0):,.0f} lbs",
+                            )
                         st.caption("Scenario estimate only. Confirm pricing, eligibility, and sales assumptions before use.")
                     else:
                         message = str(price_comparison.get("message") or financial_status.get("detail") or financial_status["status"])
@@ -3073,24 +4362,15 @@ if harvest_view_available:
             # connect unrelated periods on one continuous line.
             harvest_series = harvest_frame[harvest_frame["harvest_lbs"].notna()].copy()
             sales_series = harvest_frame[harvest_frame["planned_sales_lbs"].notna()].copy()
-            packout_series = harvest_frame[harvest_frame["packout_pct"].notna()].copy()
             dimension_filters = {key: values for key, values in filters.items() if key not in {"year", "week"}}
             harvest_filtered = apply_filters(harvest_series, dimension_filters)
             sales_filtered = apply_filters(sales_series, filters)
-            packout_filtered = apply_filters(packout_series, dimension_filters)
         else:
-            harvest_filtered = sales_filtered = packout_filtered = None
+            harvest_filtered = sales_filtered = None
         source_caption(harvest_sheet, harvest_frame, source_period(harvest_frame) if harvest_frame is not None and not harvest_frame.empty else "Reporting period not supplied")
         st.caption("Harvest and sales are shown in separate charts because only Sales by Week includes a verified crop year. Values remain in the workbook's supplied pounds; no additional packout adjustment is applied.")
         render_chart(lambda: measure_timeline(harvest_filtered, ["harvest_lbs"]) if harvest_filtered is not None else None, "harvest_timeline", "Forecast harvest pounds by source week")
         render_chart(lambda: measure_timeline(sales_filtered, ["planned_sales_lbs"]) if sales_filtered is not None else None, "sales_timeline", "Planned sales pounds by crop year and week")
-        render_chart(lambda: packout_chart(packout_filtered) if packout_filtered is not None else None, "packout", "Monthly packout percentages from the workbook")
-        if packout_filtered is not None and not packout_filtered.empty and "source_cell" in packout_filtered:
-            with st.expander("Packout source points"):
-                st.dataframe(
-                    packout_filtered[["product", "period_label", "packout_pct", "source_cell", "source_period"]],
-                    width="stretch", hide_index=True,
-                )
 
 if purchasing_view_available:
     if active_page == "Purchasing & Loads":

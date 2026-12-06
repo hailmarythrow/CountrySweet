@@ -31,6 +31,7 @@ LOGGER = logging.getLogger("country_sweet.snapshot")
 
 
 DEFAULT_NAMESPACE = "bako_sweet_dev"
+PRIVATE_NAMESPACE_PREFIX = "bako_sweet_private_"
 SNAPSHOT_SCHEMA_VERSION = "dashboard-snapshot-v1"
 MAX_CHUNK_BYTES = 700_000
 REQUIRED_SEMANTICS = frozenset({"inventory", "inventory_timeline"})
@@ -63,6 +64,8 @@ class SnapshotSource:
     validation_status: str = "validated"
     publisher_uid: str | None = None
     publisher_display_name: str | None = None
+    publisher_email: str | None = None
+    publisher_role: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("workbook_id", "filename", "source_version", "source_checksum", "validation_status"):
@@ -94,6 +97,19 @@ def _safe_namespace(namespace: str) -> str:
     return value
 
 
+def private_snapshot_namespace(owner_uid: str) -> str:
+    """Return the opaque Firestore namespace owned by one Firebase Admin.
+
+    The UID is never used directly as a collection name.  Callers must still
+    derive this value from the server-verified session on every request.
+    """
+    normalized_uid = str(owner_uid or "").strip()
+    if not normalized_uid:
+        raise ValueError("A verified Firebase UID is required for private workbook storage.")
+    digest = hashlib.sha256(normalized_uid.encode("utf-8")).hexdigest()[:32]
+    return f"{PRIVATE_NAMESPACE_PREFIX}{digest}"
+
+
 def _collections(namespace: str) -> tuple[str, str, str]:
     safe = _safe_namespace(namespace)
     return (
@@ -101,6 +117,11 @@ def _collections(namespace: str) -> tuple[str, str, str]:
         f"{safe}_dashboard_snapshot_chunks",
         f"{safe}_dashboard_snapshot_active",
     )
+
+
+def _publication_activity_collection(namespace: str) -> str:
+    """Return the immutable publication-history collection for a namespace."""
+    return f"{_safe_namespace(namespace)}_dashboard_publication_activity"
 
 
 def _jsonable(value: Any) -> Any:
@@ -195,6 +216,32 @@ def _semantic_frames(report: WorkbookReport) -> tuple[dict[str, pd.DataFrame], d
 def _validated_source(source: SnapshotSource) -> None:
     if source.validation_status.casefold() not in {"validated", "passed", "success", "successful"}:
         raise SnapshotValidationError(f"Refusing to publish validation status {source.validation_status!r}")
+
+
+def _publication_activity_payload(
+    snapshot_id: str,
+    source: SnapshotSource,
+    published_at: datetime,
+    *,
+    namespace: str,
+) -> dict[str, Any]:
+    """Build the immutable activity document for one successful publication."""
+    return {
+        "publication_id": snapshot_id,
+        "snapshot_id": snapshot_id,
+        "snapshot_version": snapshot_id,
+        "namespace": _safe_namespace(namespace),
+        "event_type": "workbook_published",
+        "publication_outcome": "successful",
+        "status": "successful",
+        "published_at": published_at,
+        "source_filename": source.filename,
+        "workbook_id": source.workbook_id,
+        "publisher_uid": source.publisher_uid,
+        "publisher_display_name": source.publisher_display_name,
+        "publisher_email": source.publisher_email,
+        "publisher_role": source.publisher_role,
+    }
 
 
 def _batch_set(client: firestore.Client, references: list[tuple[Any, Mapping[str, Any]]]) -> None:
@@ -314,6 +361,8 @@ def publish_dashboard_snapshot(
             "validation_status": source.validation_status,
             "publisher_uid": source.publisher_uid,
             "publisher_display_name": source.publisher_display_name,
+            "publisher_email": source.publisher_email,
+            "publisher_role": source.publisher_role,
             "published_at": published_at,
             "preferred_sheet": report.preferred_sheet,
             "available_sheets": [str(item) for item in report.available_sheets],
@@ -371,24 +420,29 @@ def publish_dashboard_snapshot(
             "source_checksum": source.source_checksum,
             "publisher_uid": source.publisher_uid,
             "publisher_display_name": source.publisher_display_name,
+            "publisher_email": source.publisher_email,
+            "publisher_role": source.publisher_role,
         }
+        activity_ref = client.collection(_publication_activity_collection(namespace)).document(snapshot_id)
+        activity = _publication_activity_payload(snapshot_id, source, published_at, namespace=namespace)
         pointer_started = perf_counter()
-        if expected_active_version is None:
-            pointer_ref.set(pointer)
-        else:
-            transaction = client.transaction()
+        transaction = client.transaction()
 
-            @firestore.transactional
-            def commit_pointer(transaction: firestore.Transaction) -> None:
+        @firestore.transactional
+        def commit_publication(transaction: firestore.Transaction) -> None:
+            if expected_active_version is not None:
                 current_snapshot = pointer_ref.get(transaction=transaction)
                 current_version = (current_snapshot.to_dict() or {}).get("snapshot_version") if current_snapshot.exists else None
                 if current_version != expected_active_version:
                     raise ConcurrentSnapshotUpdateError(
                         f"Active dashboard snapshot changed from expected {expected_active_version!r} to {current_version!r}"
                     )
-                transaction.set(pointer_ref, pointer)
+            transaction.set(pointer_ref, pointer)
+            # The activity document ID is the immutable publication ID, so a
+            # retried transaction cannot create a duplicate history entry.
+            transaction.set(activity_ref, activity)
 
-            commit_pointer(transaction)
+        commit_publication(transaction)
         pointer_commit_ms = (perf_counter() - pointer_started) * 1000
         total_ms = (perf_counter() - serialization_started) * 1000
         LOGGER.info(
@@ -407,6 +461,33 @@ def publish_dashboard_snapshot(
         except Exception:
             pass
         raise
+
+
+def publish_private_dashboard_snapshot(
+    report: WorkbookReport,
+    source: SnapshotSource,
+    *,
+    owner_uid: str,
+    client: firestore.Client | None = None,
+    expected_active_version: str | None = None,
+) -> DashboardSnapshot:
+    """Persist one Admin-owned workbook without touching the shared pointer.
+
+    This deliberately reuses the immutable snapshot format, but the namespace
+    is derived from the verified owner UID and therefore has no shared active
+    pointer or public publication-history path.
+    """
+    normalized_uid = str(owner_uid or "").strip()
+    if not normalized_uid or str(source.publisher_uid or "").strip() != normalized_uid:
+        raise SnapshotValidationError("Private workbook publication requires the verified Admin UID as owner.")
+    namespace = private_snapshot_namespace(normalized_uid)
+    return publish_dashboard_snapshot(
+        report,
+        source,
+        client=client,
+        namespace=namespace,
+        expected_active_version=expected_active_version,
+    )
 
 
 def _restore_snapshot_document(
@@ -522,6 +603,21 @@ def restore_dashboard_snapshot(
     return snapshot
 
 
+def restore_private_dashboard_snapshot(
+    *,
+    owner_uid: str,
+    client: firestore.Client | None = None,
+    snapshot_id: str | None = None,
+) -> DashboardSnapshot | None:
+    """Restore only the verified Admin's private workbook snapshot."""
+    namespace = private_snapshot_namespace(owner_uid)
+    return restore_dashboard_snapshot(
+        client=client,
+        namespace=namespace,
+        snapshot_id=snapshot_id,
+    )
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _restore_snapshot_cached(snapshot_id: str, namespace: str, _client: Any) -> DashboardSnapshot:
     """Restore one immutable snapshot once per version and process.
@@ -551,6 +647,8 @@ def _restore_snapshot_cached(snapshot_id: str, namespace: str, _client: Any) -> 
         validation_status=str(payload.get("validation_status", "validated")),
         publisher_uid=payload.get("publisher_uid"),
         publisher_display_name=payload.get("publisher_display_name"),
+        publisher_email=payload.get("publisher_email"),
+        publisher_role=payload.get("publisher_role"),
     )
     published_at = payload.get("published_at")
     if not isinstance(published_at, datetime):
@@ -651,3 +749,102 @@ def read_snapshot_refresh_metadata(
         "display_name": payload.get("last_refresh_display_name"),
         "refreshed_at": payload.get("last_refresh_at"),
     }
+
+
+def _publication_activity_from_document(document: Any, *, legacy_snapshot: bool = False) -> dict[str, Any] | None:
+    """Normalize a new activity record or legacy snapshot metadata document."""
+    payload = document.to_dict() or {}
+    outcome = str(payload.get("publication_outcome") or "").casefold()
+    status = str(payload.get("status") or "").casefold()
+    if legacy_snapshot:
+        if outcome not in {"", "successful", "success", "published"} or status not in {"", "complete", "successful", "success"}:
+            return None
+    elif outcome not in {"successful", "success", "published"} or status not in {"", "successful", "success", "complete"}:
+        return None
+    snapshot_id = str(payload.get("publication_id") or payload.get("snapshot_id") or document.id or "").strip()
+    published_at = payload.get("published_at")
+    if not snapshot_id or published_at is None:
+        return None
+    publisher_display_name = str(payload.get("publisher_display_name") or "").strip()
+    publisher_email = str(payload.get("publisher_email") or "").strip()
+    return {
+        "publication_id": snapshot_id,
+        "snapshot_id": snapshot_id,
+        "event_type": str(payload.get("event_type") or "workbook_published"),
+        "publisher_uid": str(payload.get("publisher_uid") or "").strip() or None,
+        "publisher_display_name": publisher_display_name or None,
+        "publisher_email": publisher_email or None,
+        "publisher_role": str(payload.get("publisher_role") or "").strip() or None,
+        "publisher_label": publisher_display_name or publisher_email or "Unknown publisher",
+        "source_filename": str(payload.get("source_filename") or payload.get("filename") or "Workbook filename unavailable"),
+        "published_at": published_at,
+        "publication_outcome": "successful",
+    }
+
+
+def _has_verified_publication_identity(record: Mapping[str, Any]) -> bool:
+    """Return whether history metadata contains a trusted server identity.
+
+    A display name or email can be missing or stale; the immutable publisher
+    UID is the identity captured at the authenticated publication boundary.
+    """
+    return bool(str(record.get("publisher_uid") or "").strip())
+
+
+def _recent_publication_documents(collection_ref: Any, limit: int) -> list[Any]:
+    """Read newest documents while retaining compatibility with test clients."""
+    order_by = getattr(collection_ref, "order_by", None)
+    if not callable(order_by):
+        return []
+    query = order_by("published_at", direction=firestore.Query.DESCENDING)
+    limiter = getattr(query, "limit", None)
+    if callable(limiter):
+        query = limiter(limit)
+    stream = getattr(query, "stream", None)
+    return list(stream()) if callable(stream) else []
+
+
+def read_snapshot_publication_activity(
+    *,
+    client: firestore.Client | None = None,
+    namespace: str = DEFAULT_NAMESPACE,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Return successful workbook publications, newest first.
+
+    New immutable activity records are preferred. Older snapshot metadata is
+    used as a read-only fallback when it contains reliable publication fields.
+    No dashboard read creates or changes history records.
+    """
+    safe_limit = max(1, min(int(limit), 100))
+    client = client or get_firestore_client()
+    activity_collection = client.collection(_publication_activity_collection(namespace))
+    snapshot_collection, _, _ = _collections(namespace)
+    # Read a bounded window larger than the visible limit so legacy records
+    # without a publisher UID do not consume the newest verified slots.  The
+    # underlying documents remain unchanged in Firestore.
+    fetch_limit = min(max(safe_limit * 5, 50), 500)
+    documents = _recent_publication_documents(activity_collection, fetch_limit)
+    records: dict[str, dict[str, Any]] = {}
+    for document in documents:
+        record = _publication_activity_from_document(document)
+        if record and _has_verified_publication_identity(record):
+            records[record["publication_id"]] = record
+    if len(records) < safe_limit:
+        legacy_documents = _recent_publication_documents(client.collection(snapshot_collection), fetch_limit)
+        for document in legacy_documents:
+            record = _publication_activity_from_document(document, legacy_snapshot=True)
+            if record and _has_verified_publication_identity(record):
+                records.setdefault(record["publication_id"], record)
+
+    def sort_key(record: Mapping[str, Any]) -> datetime:
+        value = record.get("published_at")
+        if isinstance(value, datetime):
+            return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        try:
+            parsed = datetime.fromisoformat(str(value))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            return datetime.min.replace(tzinfo=timezone.utc)
+
+    return sorted(records.values(), key=sort_key, reverse=True)[:safe_limit]

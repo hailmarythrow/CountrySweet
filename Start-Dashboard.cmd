@@ -23,6 +23,14 @@ rem bako_sweet_dev namespace and does not store workbook binaries.
 if not defined BAKO_DEV_FIRESTORE_SNAPSHOTS set "BAKO_DEV_FIRESTORE_SNAPSHOTS=true"
 if not defined BAKO_DEV_FIRESTORE_SNAPSHOT_NAMESPACE set "BAKO_DEV_FIRESTORE_SNAPSHOT_NAMESPACE=bako_sweet_dev"
 
+rem Enable the local-only workbook preview controls. Local-linked refreshes are
+rem parsed in this process and are explicitly blocked from Firebase publishing.
+if not defined BAKO_LOCAL_WORKBOOK_DEMO set "BAKO_LOCAL_WORKBOOK_DEMO=true"
+if not defined BAKO_CSUB_LOCAL_CONFIG set "BAKO_CSUB_LOCAL_CONFIG=%~dp0.csub-local\csub_demo_workbook.json"
+rem Keep local-file selection separate from the normal authenticated dashboard.
+rem Set this to true only for an explicitly isolated developer test session.
+if not defined BAKO_LOCAL_WORKBOOK_TEST_MODE set "BAKO_LOCAL_WORKBOOK_TEST_MODE=false"
+
 rem The Codex/desktop environment may provide a local HTTP proxy that cannot
 rem carry Google's Firestore gRPC traffic. Keep the proxy for other services,
 rem but route Firebase/Google APIs directly so persistence cannot stall the UI.

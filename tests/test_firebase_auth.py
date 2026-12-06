@@ -15,6 +15,7 @@ from utils.firebase_auth import (
     employee_from_verified_claims,
     invitation_digest,
     FIREBASE_AUTH_JS,
+    FIREBASE_AUTH_CSS,
     remember_employee,
     require_permission,
     session_employee,
@@ -49,6 +50,13 @@ class FirebaseAuthTests(unittest.TestCase):
         publisher = employee_from_verified_claims(claims(role="publisher"), config=self.config)
         self.assertTrue(publisher.can("publish_workbook"))
         self.assertFalse(publisher.can("manage_users"))
+
+    def test_verified_identity_falls_back_to_email_without_profile_name(self):
+        identity_claims = claims(role="publisher")
+        identity_claims.pop("name")
+        employee = employee_from_verified_claims(identity_claims, config=self.config)
+        self.assertEqual(employee.display_name, employee.email)
+        self.assertIsNone(employee.first_name)
 
     def test_placeholder_web_configuration_is_not_treated_as_ready(self):
         placeholder = FirebaseAuthConfig(
@@ -114,6 +122,11 @@ class FirebaseAuthTests(unittest.TestCase):
         self.assertIn("Firebase token acquisition timed out.", FIREBASE_AUTH_JS)
         self.assertIn("return () => { disposed = true;", FIREBASE_AUTH_JS)
         self.assertNotIn("sessionStorage", FIREBASE_AUTH_JS)
+
+    def test_sign_in_button_gradient_is_scoped_to_existing_submit_button(self):
+        self.assertIn("#firebase-auth-login.firebase-auth-primary", FIREBASE_AUTH_CSS)
+        self.assertIn("linear-gradient(110deg, #ffa500 0%, #ff8500 48%, #f45a00 100%)", FIREBASE_AUTH_CSS)
+        self.assertIn("color: #004322 !important", FIREBASE_AUTH_CSS)
 
     def test_session_contains_no_raw_token_and_expires(self):
         employee = employee_from_verified_claims(claims(role="admin"), config=self.config)

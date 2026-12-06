@@ -308,8 +308,51 @@ def inventory_mix_donut(frame: pd.DataFrame):
 
 
 def dimension_bar(frame: pd.DataFrame, dimension: str, title: str):
-    summary = frame.dropna(subset=[dimension]).groupby(dimension, as_index=False)["stored_lbs"].sum(min_count=1).sort_values("stored_lbs", ascending=False)
-    return px.bar(summary, x="stored_lbs", y=dimension, orientation="h", labels={"stored_lbs": "Stored pounds", dimension: title})
+    """Build the Product Breakdown bar for one independent product dimension.
+
+    ``variety`` and ``size`` are separate normalized columns in the shared
+    inventory frame.  Group by the requested dimension *and* classification so
+    each variety/size appears once on the axis with distinct Organic and
+    Conventional bars.  Never derive chart labels by concatenating product
+    and size values.
+    """
+    # Plotly otherwise renders an empty bar chart with a misleading -1..1
+    # axis when the workbook supplied no stored-pound values.  Treat that as
+    # an unavailable chart so the caller can show a clear diagnostic instead.
+    if frame is None or dimension not in frame or "stored_lbs" not in frame:
+        return None
+    chart_frame = frame.copy()
+    chart_frame["stored_lbs"] = pd.to_numeric(chart_frame["stored_lbs"], errors="coerce")
+    chart_frame = chart_frame.dropna(subset=[dimension, "stored_lbs"])
+    if chart_frame.empty:
+        return None
+    color_map = {"Organic": "#2f855a", "Conventional": "#e07a3f"}
+    if "classification" in chart_frame:
+        chart_frame["classification"] = chart_frame["classification"].astype("string").str.strip().str.title()
+        chart_frame = chart_frame.dropna(subset=["classification"])
+        chart_frame = chart_frame[chart_frame["classification"].isin(color_map)]
+    if chart_frame.empty:
+        return None
+    group_fields = [dimension, "classification"] if "classification" in chart_frame else [dimension]
+    summary = (
+        chart_frame.groupby(group_fields, as_index=False, dropna=False)["stored_lbs"]
+        .sum(min_count=1)
+        .dropna(subset=["stored_lbs"])
+        .sort_values("stored_lbs", ascending=False)
+    )
+    if summary.empty:
+        return None
+    kwargs = {
+        "x": "stored_lbs", "y": dimension, "orientation": "h",
+        "labels": {"stored_lbs": "Stored pounds", dimension: title, "classification": ""},
+    }
+    if "classification" in summary:
+        kwargs.update({
+            "color": "classification",
+            "barmode": "group",
+            "color_discrete_map": color_map,
+        })
+    return px.bar(summary, **kwargs)
 
 
 def measure_timeline(frame: pd.DataFrame, measures: list[str]):
@@ -346,37 +389,6 @@ def measure_timeline(frame: pd.DataFrame, measures: list[str]):
         timeline["period"] = timeline[group_fields[0]].astype(str)
     chart_data = timeline.melt(id_vars=["period"], value_vars=values, var_name="measure", value_name="value").dropna(subset=["value"])
     return px.line(chart_data, x="period", y="value", color="measure", markers=True, labels={"period": "Reporting period", "value": "Value", "measure": ""})
-
-
-def packout_chart(frame: pd.DataFrame):
-    if "packout_pct" not in frame or not frame["packout_pct"].notna().any():
-        return None
-    if "period_label" in frame and frame["period_label"].notna().any():
-        summary = frame.dropna(subset=["packout_pct", "period_label"]).groupby("period_label", as_index=False)["packout_pct"].mean()
-        if "month" in frame:
-            order = frame.dropna(subset=["packout_pct", "period_label", "month"])[["period_label", "month", "year"]].drop_duplicates()
-            order["month_number"] = pd.to_datetime(order["month"], format="%B", errors="coerce").dt.month
-            order["year_sort"] = pd.to_numeric(order["year"], errors="coerce").fillna(-1)
-            order = order.sort_values(["year_sort", "month_number"])
-            category_order = order["period_label"].drop_duplicates().tolist()
-        else:
-            category_order = []
-        fig = px.line(summary, x="period_label", y="packout_pct", markers=True, labels={"period_label": "Month", "packout_pct": "Packout percentage"})
-        if category_order:
-            fig.update_xaxes(categoryorder="array", categoryarray=category_order)
-        fig.update_yaxes(tickformat=".0%")
-        return fig
-    fields = [field for field in ["year", "week"] if field in frame and frame[field].notna().any()]
-    if fields:
-        summary = frame.groupby(fields, as_index=False)["packout_pct"].mean().sort_values(fields)
-        summary["period"] = summary[fields].astype("Int64").astype(str).agg(" W".join, axis=1) if len(fields) > 1 else summary[fields[0]].astype(str)
-        fig = px.line(summary, x="period", y="packout_pct", markers=True, labels={"period": "Reporting period", "packout_pct": "Packout percentage"})
-        fig.update_yaxes(tickformat=".0%")
-        return fig
-    summary = frame.dropna(subset=["packout_pct"]).reset_index().rename(columns={"index": "record"})
-    fig = px.bar(summary, x="record", y="packout_pct", labels={"record": "Record", "packout_pct": "Packout percentage"})
-    fig.update_yaxes(tickformat=".0%")
-    return fig
 
 
 def load_comparison(frame: pd.DataFrame):

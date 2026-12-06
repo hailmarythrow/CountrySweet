@@ -21,10 +21,10 @@ from openpyxl.utils import get_column_letter
 
 
 LOGGER = logging.getLogger("country_sweet.excel")
-REPORT_SCHEMA_VERSION = "sheet-report-source-views-v8-pricing-reference-views"
+REPORT_SCHEMA_VERSION = "sheet-report-source-views-v9-dual-current-week-layout"
 
 CANONICAL_COLUMNS = [
-    "product", "variety", "classification", "size", "packaging_type", "units",
+    "product", "variety", "classification", "size", "source_size", "packaging_type", "units",
     "stored_lbs", "forecast_demand_lbs", "planned_sales_lbs", "starting_inventory_lbs",
     "contribution_margin", "upcoming_demand_lbs", "harvest_lbs", "sales_lbs", "packout_pct",
     "purchased_loads", "remaining_loads", "year", "week", "reporting_date",
@@ -32,7 +32,7 @@ CANONICAL_COLUMNS = [
 
 # These are deliberately bounded. They cover the real model layouts without
 # trusting a worksheet's potentially inflated max_row/max_column metadata.
-CURRENT_WEEK_BOUNDS = (1, 60, 1, 34)       # A1:AH60
+CURRENT_WEEK_BOUNDS = (1, 60, 1, 35)       # A1:AI60
 FORECAST_BOUNDS = (1, 70, 1, 74)           # A1:BV70
 HARVEST_BOUNDS = (1, 44, 1, 20)            # A1:T44
 SALES_BOUNDS = (1, 61, 1, 67)              # A1:BO61
@@ -127,6 +127,16 @@ def normalize_frame(frame: pd.DataFrame) -> pd.DataFrame:
     for field_name in ["product", "variety", "classification", "size", "packaging_type", "units", "inventory_state"]:
         if field_name in result:
             result[field_name] = result[field_name].where(result[field_name].notna(), pd.NA).astype("string").str.strip()
+    if "size" in result:
+        # Keep the source spelling for auditability while exposing one shared
+        # canonical size dimension to every dashboard consumer.
+        raw_sizes = result["size"].copy()
+        if "source_size" not in result:
+            result["source_size"] = raw_sizes
+        else:
+            result["source_size"] = result["source_size"].where(result["source_size"].notna(), raw_sizes)
+        result["source_size"] = result["source_size"].where(result["source_size"].notna(), pd.NA).astype("string").str.strip()
+        result["size"] = raw_sizes.map(_canonical_inventory_size).astype("string")
     if "variety" in result:
         result["variety"] = result["variety"].map(_canonical_variety).astype("string")
     if "classification" in result:
@@ -182,7 +192,10 @@ def _formula_quality_bounded(formula_ws: Any, cached_ws: Any, bounds: tuple[int,
     return formula_cells, formula_errors, missing_results, error_cells, missing_cells
 
 
-_SIZE_PATTERNS = ("10-12 oz", "10-12oz", "#1 Jewel", "Medium", "Jumbo", "14oz", "Baby", "Small", "#1")
+_SIZE_PATTERNS = (
+    "10-12 oz", "10-12oz", "#1 Jewel", "Process", "Petite", "SEED",
+    "Medium", "Jumbo", "14oz", "Baby", "Small", "#1",
+)
 
 _DISPLAY_VARIETIES = {
     "covington": "Covington",
@@ -229,6 +242,125 @@ def _canonical_variety(value: object) -> str | None:
     if not clean:
         return None
     return _DISPLAY_VARIETIES.get(clean.casefold(), clean)
+
+
+def _canonical_inventory_variety(value: object) -> str | None:
+    """Canonicalize a product family using the workbook's verified aliases."""
+    canonical = _canonical_variety(value)
+    if canonical is None:
+        return None
+    return _INTERNAL_VARIETY_ALIASES.get(canonical.casefold(), canonical)
+
+
+def _canonical_inventory_size(value: object) -> str | None:
+    """Normalize equivalent size spellings to one reporting category.
+
+    Country Sweet treats ``#1`` as shorthand for ``#1 Jewel``.  The source
+    spelling is retained separately by :func:`normalize_frame` so source
+    lineage and historical snapshots remain auditable.
+    """
+    if value is None or pd.isna(value):
+        return None
+    clean = re.sub(r"\s+", " ", str(value).strip())
+    if not clean:
+        return None
+    normalized = clean.casefold().replace(" ", "")
+    jewel_normalized = normalized.replace("-", "").replace("–", "").replace("—", "")
+    aliases = {
+        "10-12oz": "10-12oz",
+        "10–12oz": "10-12oz",
+        "#1jewel": "#1 Jewel",
+        "#1": "#1 Jewel",
+        "14oz": "14oz",
+    }
+    if jewel_normalized in {"#1", "#1jewel"}:
+        return "#1 Jewel"
+    return aliases.get(normalized, clean)
+
+
+def canonical_inventory_size(value: object) -> str | None:
+    """Public shared size normalizer for downstream dashboard components."""
+    return _canonical_inventory_size(value)
+
+
+def _normalize_inventory_dimensions(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Repair malformed persisted dimensions from the immutable product label.
+
+    Older Firebase snapshots can contain a valid ``product`` label alongside
+    shifted ``variety``/``size`` fields.  Re-derive only suspicious fields from
+    that label, preserving the original label and all inventory quantities.
+    """
+    if frame is None or frame.empty:
+        return frame, {"variety": 0, "size": 0, "classification": 0}
+    result = frame.copy()
+    repairs = {"variety": 0, "size": 0, "classification": 0}
+    valid_classifications = {"organic", "conventional"}
+    valid_sizes = {
+        _canonical_inventory_size(size).casefold()
+        for size in _SIZE_PATTERNS
+        if _canonical_inventory_size(size)
+    }
+    # Keep legacy source spellings in the malformed-dimension detector even
+    # though they now normalize to the canonical ``#1 Jewel`` category.
+    valid_size_spellings = valid_sizes | {
+        re.sub(r"\s+", "", str(size).strip().casefold())
+        for size in _SIZE_PATTERNS
+    }
+    recognized_varieties = {value.casefold() for value in _DISPLAY_VARIETIES.values()}
+    recognized_varieties.update(_INTERNAL_VARIETY_ALIASES)
+
+    for row_index in result.index:
+        row = result.loc[row_index]
+        product = row.get("product")
+        classification = str(row.get("classification") or "").strip()
+        classification_key = classification.casefold()
+        if classification_key not in valid_classifications:
+            classification = None
+        parsed_classification = (
+            "Conventional" if isinstance(product, str) and product.startswith("Conv. ")
+            else "Organic" if isinstance(product, str) and product.startswith("Org. ")
+            else None
+        )
+        if classification is None and parsed_classification is not None:
+            result.at[row_index, "classification"] = parsed_classification
+            classification = parsed_classification
+            repairs["classification"] += 1
+
+        parsed_variety = parsed_size = None
+        if product is not None and not pd.isna(product):
+            _, parsed_variety, parsed_size = _split_product_label(str(product), classification)
+        parsed_variety = _canonical_inventory_variety(parsed_variety)
+        parsed_size = _canonical_inventory_size(parsed_size)
+
+        explicit_variety = _canonical_inventory_variety(row.get("variety"))
+        explicit_size = _canonical_inventory_size(row.get("size"))
+        explicit_variety_key = str(explicit_variety or "").casefold()
+        explicit_size_key = str(explicit_size or "").casefold()
+        variety_suspicious = (
+            not explicit_variety
+            or explicit_variety_key in valid_size_spellings
+            or explicit_variety_key.startswith(("conv.", "org."))
+            or any(explicit_variety_key.endswith(size) for size in valid_size_spellings)
+        )
+        size_suspicious = (
+            not explicit_size
+            or explicit_size_key in recognized_varieties
+            or explicit_size_key in _INTERNAL_VARIETY_ALIASES
+            or explicit_size_key.startswith(("conv.", "org."))
+            or bool(re.fullmatch(r"[+-]?\d+(?:\.\d+)?", explicit_size_key))
+        )
+        if parsed_variety and variety_suspicious and explicit_variety != parsed_variety:
+            result.at[row_index, "variety"] = parsed_variety
+            repairs["variety"] += 1
+        elif explicit_variety is not None and explicit_variety != row.get("variety"):
+            result.at[row_index, "variety"] = explicit_variety
+        if parsed_size and size_suspicious and explicit_size != parsed_size:
+            result.at[row_index, "size"] = parsed_size
+            repairs["size"] += 1
+        elif explicit_size is not None and explicit_size != row.get("size"):
+            result.at[row_index, "size"] = explicit_size
+
+    return normalize_frame(result), repairs
 
 
 def _verified_variety_aliases(frame: pd.DataFrame) -> dict[str, str]:
@@ -380,41 +512,94 @@ def _parse_forecasted_inventory(rows: list[tuple[Any, ...]]) -> tuple[pd.DataFra
     return normalize_frame(pd.DataFrame(output)), {"actual_date": actual_date, "columns": len(timeline_columns)}
 
 
+def _header_column(row: tuple[Any, ...], label: str, fallback: int) -> int:
+    """Return a bounded model-table column by its worksheet header."""
+    wanted = _norm(label)
+    for index, value in enumerate(row):
+        if _norm(value) == wanted:
+            return index
+    return fallback
+
+
+def _model_period_value(rows: list[tuple[Any, ...]], label: str) -> object:
+    """Read a Current Week Model period selector from either workbook layout."""
+    wanted = _norm(label)
+    for row in rows[:12]:
+        for index, value in enumerate(row[:-1]):
+            if _norm(value) == wanted:
+                return row[index + 1]
+    return None
+
+
 def _parse_current_week(rows: list[tuple[Any, ...]], year_hint: int | None, reporting_date: Any) -> pd.DataFrame:
-    """Parse the current-week snapshot from the fixed model table D:AH."""
+    """Parse Current Week Model using the sheet's own table headers.
+
+    The original workbook stores the table at E:AC (week in G6), while the
+    updated workbook inserts a lookup column and stores it at F:AD (week in
+    H6 and year in H7).  Header-driven offsets preserve both layouts and avoid
+    treating valid Original cached values as missing.
+    """
     if len(rows) < 13:
         return _canonical_empty()
-    week_value = rows[5][6] if len(rows[5]) > 6 else pd.NA
+    header_row = rows[11]
+    product_index = _header_column(header_row, "Lookup", 5)
+    variety_index = _header_column(header_row, "Variety ID", product_index + 1)
+    size_index = _header_column(header_row, "Size ID", variety_index + 1)
+    plan_index = _header_column(header_row, "Plan LBs", size_index + 1)
+    starting_index = _header_column(header_row, "Starting Inventory", 24)
+    stored_index = _header_column(header_row, "Inventory", 29)
+    contribution_index = _header_column(header_row, "Total CM", 20)
+    upcoming_indices = [
+        index for index, value in enumerate(header_row)
+        if index > stored_index and _norm(value) == _norm("Plan LBs")
+    ][:4]
+    week_value = _model_period_value(rows, "Week")
+    if week_value is None and len(rows) > 5 and len(rows[5]) > 7:
+        week_value = rows[5][7]
+    selected_year = _model_period_value(rows, "Year")
+    if selected_year is None and len(rows) > 6 and len(rows[6]) > 7:
+        selected_year = rows[6][7]
+    selected_year = selected_year or year_hint
+    if selected_year is not None and pd.notna(selected_year):
+        try:
+            selected_year = int(selected_year)
+        except (TypeError, ValueError):
+            selected_year = year_hint
     output: list[dict[str, Any]] = []
-    for row in rows[12:55]:
-        product_source = row[4] if len(row) > 4 else None
-        fallback_product = row[3] if len(row) > 3 else None
+    for excel_row, row in enumerate(rows[12:55], start=13):
+        product_source = row[product_index] if len(row) > product_index else None
+        fallback_product = row[product_index - 1] if product_index > 0 and len(row) > product_index - 1 else None
         product_label = str(product_source or fallback_product or "").strip()
         if not product_label or product_label in {"Total", "Lookups"}:
             continue
-        variety_source = row[5] if len(row) > 5 else None
-        size = row[6] if len(row) > 6 else None
+        variety_source = row[variety_index] if len(row) > variety_index else None
+        size = row[size_index] if len(row) > size_index else None
         classification = "Conventional" if product_label.startswith("Conv. ") else "Organic" if product_label.startswith("Org. ") else None
         _, inferred_variety, inferred_size = _split_product_label(product_label, classification)
         variety = str(variety_source).strip() if variety_source is not None else inferred_variety
         if variety.startswith("Conv. ") or variety.startswith("Org. "):
             variety = variety.split(". ", 1)[1]
-        upcoming_values = [value for value in row[30:34] if value is not None]
+        upcoming_values = [
+            row[index] for index in upcoming_indices
+            if len(row) > index and row[index] is not None
+        ]
         upcoming_demand = sum(upcoming_values) if upcoming_values else pd.NA
         output.append({
             "product": product_label, "variety": variety, "classification": classification,
             "size": str(size).strip() if size is not None else inferred_size,
             "packaging_type": "Bulk Bin", "units": "lbs",
-            "stored_lbs": row[28] if len(row) > 28 else pd.NA,
-            "forecast_demand_lbs": row[7] if len(row) > 7 else pd.NA,
-            "planned_sales_lbs": row[7] if len(row) > 7 else pd.NA,
-            "starting_inventory_lbs": row[23] if len(row) > 23 else pd.NA,
-            "contribution_margin": row[19] if len(row) > 19 else pd.NA,
+            "stored_lbs": row[stored_index] if len(row) > stored_index else pd.NA,
+            "forecast_demand_lbs": row[plan_index] if len(row) > plan_index else pd.NA,
+            "planned_sales_lbs": row[plan_index] if len(row) > plan_index else pd.NA,
+            "starting_inventory_lbs": row[starting_index] if len(row) > starting_index else pd.NA,
+            "contribution_margin": row[contribution_index] if len(row) > contribution_index else pd.NA,
             "upcoming_demand_lbs": upcoming_demand,
             "harvest_lbs": pd.NA, "sales_lbs": pd.NA, "packout_pct": pd.NA,
             "purchased_loads": pd.NA, "remaining_loads": pd.NA,
-            "year": year_hint if year_hint is not None else pd.NA, "week": week_value,
+            "year": selected_year if selected_year is not None else pd.NA, "week": week_value,
             "reporting_date": reporting_date, "inventory_state": "Current",
+            "source_row": excel_row, "source_cell": f"{get_column_letter(stored_index + 1)}{excel_row}",
+            "source_sheet": "Current Week Model",
         })
     return normalize_frame(pd.DataFrame(output))
 
@@ -449,6 +634,8 @@ def _label_metadata(label: object, variety: object = None, size: object = None) 
         inferred_size = inferred_size or inferred_size_from_label
     if inferred_variety:
         inferred_variety = re.sub(r"\s+Bulk Bin$", "", inferred_variety, flags=re.IGNORECASE).strip()
+        if inferred_size and inferred_variety.casefold().endswith(str(inferred_size).casefold()):
+            inferred_variety = inferred_variety[: -len(str(inferred_size))].strip(" -")
     return product, inferred_variety, inferred_size, classification
 
 
@@ -781,6 +968,7 @@ def load_inventory_workbook(content: bytes, progress_callback: Callable[[str], N
         statuses[sheet] = reports[sheet].status
 
     forecast_meta: dict[str, Any] = {"actual_date": None, "columns": 0}
+    forecast_frame = _canonical_empty()
     parse_started = perf_counter()
     # Forecast first so Current Week Model can inherit its verified year/date.
     for sheet in ("Forecasted Inventory Levels", "Current Week Model"):
@@ -793,10 +981,43 @@ def load_inventory_workbook(content: bytes, progress_callback: Callable[[str], N
         formula_quality = _formula_quality_bounded(formula_wb[sheet], values_wb[sheet], bounds)
         if sheet == "Forecasted Inventory Levels":
             frame, forecast_meta = _parse_forecasted_inventory(values_rows)
+            forecast_frame = frame
             semantic = "inventory_timeline"
         else:
-            year_hint = int(forecast_meta["actual_date"].year) if forecast_meta.get("actual_date") else None
-            frame = _parse_current_week(values_rows, year_hint, forecast_meta.get("actual_date"))
+            # Resolve the selected current-week date from the timeline rather
+            # than inheriting the newest ACTUAL date.  A workbook can select
+            # week 46 while the timeline already contains week 47; reporting
+            # the latter date for the former period makes stale fallback data
+            # look current and breaks exact period matching.
+            selected_week = _model_period_value(values_rows, "Week")
+            selected_year = _model_period_value(values_rows, "Year")
+            try:
+                selected_week = int(selected_week) if pd.notna(selected_week) else None
+            except (TypeError, ValueError):
+                selected_week = None
+            try:
+                selected_year = int(selected_year) if pd.notna(selected_year) else None
+            except (TypeError, ValueError):
+                selected_year = None
+            current_date = None
+            period_year = selected_year or (
+                int(forecast_meta["actual_date"].year)
+                if forecast_meta.get("actual_date") is not None
+                and hasattr(forecast_meta["actual_date"], "year")
+                else None
+            )
+            if selected_week is not None and period_year is not None:
+                period_dates = forecast_frame.loc[
+                    pd.to_numeric(forecast_frame.get("year"), errors="coerce").eq(period_year)
+                    & pd.to_numeric(forecast_frame.get("week"), errors="coerce").eq(selected_week),
+                    "reporting_date",
+                ] if "forecast_frame" in locals() and not forecast_frame.empty else pd.Series(dtype="datetime64[ns]")
+                if not period_dates.empty:
+                    current_date = pd.to_datetime(period_dates, errors="coerce").dropna().min()
+            if current_date is None:
+                current_date = forecast_meta.get("actual_date")
+            year_hint = period_year or (int(current_date.year) if current_date is not None and hasattr(current_date, "year") else None)
+            frame = _parse_current_week(values_rows, year_hint, current_date)
             semantic = "inventory"
         elapsed_ms = (perf_counter() - sheet_started) * 1000
         frames[sheet] = frame
@@ -947,6 +1168,484 @@ def frame_for(report: WorkbookReport, semantic: str) -> tuple[str | None, pd.Dat
     if not sheet or sheet not in report.frames:
         return None, None
     return sheet, report.frames[sheet]
+
+
+def _inventory_identity_key(row: pd.Series) -> tuple[str, ...]:
+    """Build a stable product identity for cross-sheet inventory reconciliation."""
+    fields = ("product", "variety", "size", "classification")
+    values: list[str] = []
+    for field in fields:
+        value = row.get(field)
+        if value is None or pd.isna(value):
+            values.append("")
+        else:
+            values.append(re.sub(r"\s+", " ", str(value).replace("’", "'").strip()).casefold())
+    return tuple(values)
+
+
+def _inventory_period_key(row: pd.Series) -> tuple[tuple[str, ...], int | None, int | None, str]:
+    """Key a product identity and its reporting period for safe source merges."""
+    year_value = pd.to_numeric(row.get("year"), errors="coerce")
+    week_value = pd.to_numeric(row.get("week"), errors="coerce")
+    report_date = pd.to_datetime(row.get("reporting_date"), errors="coerce")
+    return (
+        _inventory_identity_key(row),
+        int(year_value) if pd.notna(year_value) else None,
+        int(week_value) if pd.notna(week_value) else None,
+        report_date.normalize().isoformat() if pd.notna(report_date) else "",
+    )
+
+
+def _inventory_period_pairs(frame: pd.DataFrame) -> set[tuple[int | None, int | None]]:
+    if frame is None or frame.empty:
+        return set()
+    pairs: set[tuple[int | None, int | None]] = set()
+    for _, row in frame.iterrows():
+        year_value = pd.to_numeric(row.get("year"), errors="coerce")
+        week_value = pd.to_numeric(row.get("week"), errors="coerce")
+        if pd.notna(year_value) or pd.notna(week_value):
+            pairs.add(
+                (
+                    int(year_value) if pd.notna(year_value) else None,
+                    int(week_value) if pd.notna(week_value) else None,
+                )
+            )
+    return pairs
+
+
+def _period_pair_sort_key(pair: tuple[int | None, int | None]) -> tuple[int, int, int, int]:
+    """Sort complete periods chronologically and incomplete periods safely."""
+    year_value, week_value = pair
+    return (
+        1 if year_value is None else 0,
+        int(year_value) if year_value is not None else 0,
+        1 if week_value is None else 0,
+        int(week_value) if week_value is not None else 0,
+    )
+
+
+def _format_period_pair(pair: tuple[int | None, int | None]) -> str:
+    year_value, week_value = pair
+    return f"{year_value if year_value is not None else '?'} W{week_value if week_value is not None else '?'}"
+
+
+def _period_label(frame: pd.DataFrame) -> str | None:
+    """Return a stable label without comparing integers to missing values."""
+    if frame is None or frame.empty:
+        return None
+    pairs = _inventory_period_pairs(frame)
+    if pairs:
+        return ", ".join(
+            _format_period_pair(pair)
+            for pair in sorted(pairs, key=_period_pair_sort_key)
+        )
+    dates = (
+        pd.to_datetime(frame.get("reporting_date"), errors="coerce").dropna()
+        if "reporting_date" in frame
+        else pd.Series(dtype="datetime64[ns]")
+    )
+    return dates.dt.normalize().min().date().isoformat() if not dates.empty else None
+
+
+def _period_diagnostics(frame: pd.DataFrame) -> dict[str, Any]:
+    """Summarize missing period fields without manufacturing replacements."""
+    if frame is None or frame.empty:
+        return {
+            "rows": 0,
+            "missing_year": 0,
+            "missing_week": 0,
+            "missing_both": 0,
+            "incomplete_pairs": [],
+            "incomplete_records": [],
+        }
+    years = (
+        pd.to_numeric(frame.get("year"), errors="coerce")
+        if "year" in frame
+        else pd.Series(pd.NA, index=frame.index, dtype="Float64")
+    )
+    weeks = (
+        pd.to_numeric(frame.get("week"), errors="coerce")
+        if "week" in frame
+        else pd.Series(pd.NA, index=frame.index, dtype="Float64")
+    )
+    incomplete = {
+        (int(year) if pd.notna(year) else None, int(week) if pd.notna(week) else None)
+        for year, week in zip(years, weeks)
+        if (pd.notna(year) or pd.notna(week)) and (pd.isna(year) or pd.isna(week))
+    }
+    incomplete_records: list[dict[str, Any]] = []
+    for index in frame.index[years.isna() | weeks.isna()]:
+        row = frame.loc[index]
+        incomplete_records.append({
+            "product": str(row.get("product") or ""),
+            "source_sheet": str(row.get("source_sheet") or ""),
+            "source_row": row.get("source_row"),
+            "source_cell": str(row.get("source_cell") or ""),
+            "year": int(years.loc[index]) if pd.notna(years.loc[index]) else None,
+            "week": int(weeks.loc[index]) if pd.notna(weeks.loc[index]) else None,
+        })
+    return {
+        "rows": int(len(frame)),
+        "missing_year": int(years.isna().sum()),
+        "missing_week": int(weeks.isna().sum()),
+        "missing_both": int((years.isna() & weeks.isna()).sum()),
+        "incomplete_pairs": [_format_period_pair(pair) for pair in sorted(incomplete, key=_period_pair_sort_key)],
+        "incomplete_records": incomplete_records,
+    }
+
+
+def _periods_compatible(current: pd.DataFrame, actual: pd.DataFrame) -> bool:
+    """Require matching workbook periods before combining two sources."""
+    current_dates = set(pd.to_datetime(current.get("reporting_date"), errors="coerce").dropna().dt.normalize()) if "reporting_date" in current else set()
+    actual_dates = set(pd.to_datetime(actual.get("reporting_date"), errors="coerce").dropna().dt.normalize()) if "reporting_date" in actual else set()
+    if current_dates and actual_dates:
+        return bool(current_dates & actual_dates)
+    current_pairs = _inventory_period_pairs(current)
+    actual_pairs = _inventory_period_pairs(actual)
+    if current_pairs and actual_pairs:
+        return bool(current_pairs & actual_pairs)
+    # Missing period metadata is not proof of incompatibility, but it is also
+    # not used to override an explicitly different period.
+    return not current_dates and not current_pairs
+
+
+def _latest_actual_inventory(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return the newest verified ACTUAL inventory period from the timeline."""
+    if frame is None or frame.empty or "stored_lbs" not in frame:
+        return pd.DataFrame()
+    result = normalize_frame(frame)
+    if "inventory_state" not in result:
+        return pd.DataFrame()
+    result = result[result["inventory_state"].astype("string").str.casefold().eq("actual")].copy()
+    result["stored_lbs"] = pd.to_numeric(result["stored_lbs"], errors="coerce")
+    result = result.dropna(subset=["stored_lbs"])
+    if result.empty:
+        return result
+    dates = (
+        pd.to_datetime(result["reporting_date"], errors="coerce")
+        if "reporting_date" in result
+        else pd.Series(pd.NaT, index=result.index, dtype="datetime64[ns]")
+    )
+    if dates.notna().any():
+        latest_date = dates.max().normalize()
+        return result.loc[dates.dt.normalize().eq(latest_date)].copy()
+    year_values = (
+        pd.to_numeric(result["year"], errors="coerce")
+        if "year" in result
+        else pd.Series(pd.NA, index=result.index, dtype="Float64")
+    )
+    week_values = (
+        pd.to_numeric(result["week"], errors="coerce")
+        if "week" in result
+        else pd.Series(pd.NA, index=result.index, dtype="Float64")
+    )
+    pairs = result.assign(_year=year_values.fillna(-1), _week=week_values.fillna(-1))
+    if pairs["_year"].ge(0).any() or pairs["_week"].ge(0).any():
+        latest = pairs.sort_values(["_year", "_week"]).iloc[-1]
+        return result.loc[year_values.eq(latest["_year"]) & week_values.eq(latest["_week"])].copy()
+    return result
+
+
+def build_shared_inventory_dataset(report: WorkbookReport) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Build the shared, provenance-bearing inventory view used by KPI/charts.
+
+    Current Week Model remains the preferred source. Forecasted Inventory
+    Levels contributes only the newest ACTUAL period when Current Week Model
+    has missing coverage or a zero-only placeholder that conflicts with a
+    positive equivalent ACTUAL population. Rows are keyed before combining so
+    the same inventory is never counted twice.
+    """
+    empty = _canonical_empty().copy()
+    for column, default in {
+        "inventory_quantity": pd.Series(dtype="float64"),
+        "metric_type": pd.Series(dtype="string"),
+        "source_provenance": pd.Series(dtype="string"),
+        "source_sheet": pd.Series(dtype="string"),
+    }.items():
+        empty[column] = default
+    diagnostics: dict[str, Any] = {
+        "current_rows": 0,
+        "current_valid_rows": 0,
+        "forecast_actual_rows": 0,
+        "used_forecast_fallback": False,
+        "filled_from_forecast": 0,
+        "filled_planned_sales": 0,
+        "filled_current_week_metrics": 0,
+        "warnings": [],
+    }
+    if report is None:
+        diagnostics["warnings"].append("No workbook report is available.")
+        return empty, diagnostics
+
+    current_sheet = report.semantic_sheets.get("inventory", "Current Week Model")
+    forecast_sheet = report.semantic_sheets.get("inventory_timeline", "Forecasted Inventory Levels")
+    current = normalize_frame(report.frames.get(current_sheet, _canonical_empty())).copy()
+    forecast_actual = _latest_actual_inventory(report.frames.get(forecast_sheet, _canonical_empty()))
+    diagnostics["current_rows"] = int(len(current))
+    diagnostics["forecast_actual_rows"] = int(len(forecast_actual))
+    if "stored_lbs" not in current:
+        current["stored_lbs"] = pd.NA
+    current["stored_lbs"] = pd.to_numeric(current["stored_lbs"], errors="coerce")
+    current_valid = current.dropna(subset=["stored_lbs"]).copy() if "stored_lbs" in current else current.iloc[0:0].copy()
+    current_missing_inventory = current.loc[current["stored_lbs"].isna()].copy() if "stored_lbs" in current else current.iloc[0:0].copy()
+    diagnostics["current_valid_rows"] = int(len(current_valid))
+    diagnostics["current_missing_inventory_rows"] = int(len(current_missing_inventory))
+
+    diagnostics["current_period"] = _period_label(current_valid)
+    diagnostics["actual_period"] = _period_label(forecast_actual)
+    diagnostics["period_diagnostics"] = {
+        "current": _period_diagnostics(current_valid),
+        "actual": _period_diagnostics(forecast_actual),
+    }
+
+    if current_valid.empty and forecast_actual.empty:
+        diagnostics["warnings"].append("No verified stored-pound values were found in Current Week Model or the ACTUAL inventory timeline.")
+        return empty, diagnostics
+
+    current_positive_total = float(current_valid["stored_lbs"].sum()) if not current_valid.empty else 0.0
+    actual_positive_total = float(forecast_actual["stored_lbs"].sum()) if not forecast_actual.empty else 0.0
+    current_keys = {_inventory_identity_key(row) for _, row in current_valid.iterrows()}
+    actual_keys = {_inventory_identity_key(row) for _, row in forecast_actual.iterrows()}
+    equivalent_population = bool(current_keys & actual_keys)
+    compatible_period = _periods_compatible(current_valid, forecast_actual) if not forecast_actual.empty else False
+    stale_zero_placeholder = (
+        not current_valid.empty
+        and current_positive_total == 0
+        and actual_positive_total > 0
+        and equivalent_population
+        and compatible_period
+    )
+
+    use_actual_as_base = current_valid.empty or stale_zero_placeholder
+    if use_actual_as_base and not forecast_actual.empty and (current_valid.empty or compatible_period):
+        combined = forecast_actual.copy()
+        diagnostics["used_forecast_fallback"] = True
+        provenance = "Forecasted Inventory Levels · ACTUAL fallback"
+    else:
+        combined = current_valid.copy()
+        provenance = f"{current_sheet} · verified stored pounds"
+        if not forecast_actual.empty and not compatible_period:
+            diagnostics["warnings"].append(
+                "Forecasted ACTUAL inventory was not merged because its period "
+                f"({diagnostics.get('actual_period')}) differs from the selected "
+                f"Current Week Model period ({diagnostics.get('current_period')}); "
+                "it is not presented as current."
+            )
+        if stale_zero_placeholder:
+            diagnostics["warnings"].append("Current Week Model contains a zero-only stored-pound result that conflicts with the compatible ACTUAL timeline; the timeline was used.")
+
+    if not use_actual_as_base and not forecast_actual.empty and compatible_period:
+        existing_keys = {_inventory_period_key(row) for _, row in combined.iterrows()}
+        fill_rows = forecast_actual.loc[
+            ~forecast_actual.apply(_inventory_period_key, axis=1).isin(existing_keys)
+        ].copy()
+        if not fill_rows.empty:
+            fill_rows["source_provenance"] = "Forecasted Inventory Levels · ACTUAL coverage fill"
+            combined = pd.concat([combined, fill_rows], ignore_index=True, sort=False)
+            diagnostics["filled_from_forecast"] = int(len(fill_rows))
+
+    # Keep rows whose inventory formula is genuinely unavailable when the
+    # selected Current Week Model is otherwise usable.  Their planned-sales
+    # value can still be reconciled from Sales by Week, while charts and
+    # inventory totals continue to exclude the missing quantity rather than
+    # silently converting it to zero.
+    if not use_actual_as_base and not current_missing_inventory.empty:
+        current_missing_inventory = current_missing_inventory.copy()
+        current_missing_inventory["source_provenance"] = f"{current_sheet} · inventory value unavailable"
+        combined = pd.concat([combined, current_missing_inventory], ignore_index=True, sort=False)
+
+    if combined.empty:
+        diagnostics["warnings"].append("No compatible inventory rows remain after period and metric validation.")
+        return empty, diagnostics
+
+    combined, dimension_repairs = _normalize_inventory_dimensions(combined)
+    diagnostics["dimension_repairs"] = dimension_repairs
+    if any(dimension_repairs.values()):
+        diagnostics["warnings"].append(
+            "Repaired malformed persisted product dimensions from source product labels: "
+            + ", ".join(f"{field}={count}" for field, count in dimension_repairs.items() if count)
+            + "."
+        )
+    combined["stored_lbs"] = pd.to_numeric(combined["stored_lbs"], errors="coerce")
+    if "forecast_demand_lbs" not in combined:
+        combined["forecast_demand_lbs"] = pd.NA
+    if "planned_sales_lbs" not in combined:
+        combined["planned_sales_lbs"] = pd.NA
+    combined = combined.loc[
+        combined["stored_lbs"].notna()
+        | pd.to_numeric(combined["forecast_demand_lbs"], errors="coerce").notna()
+        | pd.to_numeric(combined["planned_sales_lbs"], errors="coerce").notna()
+    ].copy()
+    diagnostics["selected_period"] = _period_label(combined)
+    diagnostics["period_diagnostics"]["selected"] = _period_diagnostics(combined)
+    incomplete_sources = {
+        name: details["incomplete_pairs"]
+        for name, details in diagnostics["period_diagnostics"].items()
+        if details["incomplete_pairs"]
+    }
+    if incomplete_sources:
+        diagnostics["warnings"].append(
+            "Incomplete reporting period metadata was preserved: "
+            + "; ".join(f"{name} ({', '.join(periods)})" for name, periods in incomplete_sources.items())
+            + "."
+        )
+    missing_sources = {
+        name: details
+        for name, details in diagnostics["period_diagnostics"].items()
+        if details["missing_year"] or details["missing_week"]
+    }
+    if missing_sources:
+        diagnostics["warnings"].append(
+            "Reporting period fields are missing from some retained rows: "
+            + "; ".join(
+                f"{name} missing year={details['missing_year']}, week={details['missing_week']}"
+                for name, details in missing_sources.items()
+            )
+            + "."
+        )
+
+    # Planned sales are a separate workbook metric.  Current Week Model can
+    # legitimately have an empty formula result, so fill only exact
+    # product/variety/size/classification + crop-year/week matches from the
+    # verified Sales by Week matrix.  Never infer a value from a different
+    # period or turn an unavailable result into zero.
+    sales_sheet = report.semantic_sheets.get("sales_source", "Sales by Week")
+    sales = normalize_frame(report.frames.get(sales_sheet, _canonical_empty()))
+    if not sales.empty and "planned_sales_lbs" in sales:
+        sales["planned_sales_lbs"] = pd.to_numeric(sales["planned_sales_lbs"], errors="coerce")
+        sales = sales.dropna(subset=["planned_sales_lbs"]).copy()
+        if not sales.empty and {"year", "week"}.issubset(sales.columns) and {"year", "week"}.issubset(combined.columns):
+            sales_lookup: dict[tuple[tuple[str, ...], int, int], float] = {}
+            for _, sales_row in sales.iterrows():
+                year_value = pd.to_numeric(sales_row.get("year"), errors="coerce")
+                week_value = pd.to_numeric(sales_row.get("week"), errors="coerce")
+                if pd.isna(year_value) or pd.isna(week_value):
+                    continue
+                key = (_inventory_identity_key(sales_row), int(year_value), int(week_value))
+                sales_lookup[key] = sales_lookup.get(key, 0.0) + float(sales_row["planned_sales_lbs"])
+            if sales_lookup:
+                if "planned_sales_lbs" not in combined:
+                    combined["planned_sales_lbs"] = pd.NA
+                combined["planned_sales_lbs"] = pd.to_numeric(combined["planned_sales_lbs"], errors="coerce")
+                filled_sales = 0
+                for row_index, inventory_row in combined.iterrows():
+                    year_value = pd.to_numeric(inventory_row.get("year"), errors="coerce")
+                    week_value = pd.to_numeric(inventory_row.get("week"), errors="coerce")
+                    if pd.isna(year_value) or pd.isna(week_value):
+                        continue
+                    lookup_key = (_inventory_identity_key(inventory_row), int(year_value), int(week_value))
+                    if lookup_key in sales_lookup:
+                        source_value = sales_lookup[lookup_key]
+                        # Sales by Week is the authoritative plan matrix.  A
+                        # cached GETPIVOTDATA zero in Current Week Model can be
+                        # stale even when the exact period has a non-zero plan;
+                        # overwrite it with the verified exact-match value.
+                        if pd.isna(inventory_row["planned_sales_lbs"]) or float(inventory_row["planned_sales_lbs"]) != source_value:
+                            combined.at[row_index, "planned_sales_lbs"] = source_value
+                            filled_sales += 1
+                diagnostics["filled_planned_sales"] = filled_sales
+                if filled_sales:
+                    combined["demand_provenance"] = combined.get("demand_provenance", pd.Series(pd.NA, index=combined.index, dtype="string"))
+                    combined.loc[combined["demand_provenance"].isna() & combined["planned_sales_lbs"].notna(), "demand_provenance"] = "Sales by Week · exact year/week/product match"
+
+    # The current-week parser defines forecast_demand_lbs and planned_sales_lbs
+    # as the same workbook field. Keep that equivalence explicit for fallback
+    # rows, then leave genuinely missing demand unavailable.
+    if "planned_sales_lbs" not in combined:
+        combined["planned_sales_lbs"] = pd.NA
+    if "forecast_demand_lbs" not in combined:
+        combined["forecast_demand_lbs"] = pd.NA
+    combined["planned_sales_lbs"] = pd.to_numeric(combined["planned_sales_lbs"], errors="coerce")
+    combined["forecast_demand_lbs"] = pd.to_numeric(combined["forecast_demand_lbs"], errors="coerce")
+    if "demand_provenance" in combined:
+        exact_sales = combined["demand_provenance"].astype("string").eq("Sales by Week · exact year/week/product match")
+        combined.loc[exact_sales, "forecast_demand_lbs"] = combined.loc[exact_sales, "planned_sales_lbs"]
+    demand_missing = combined["forecast_demand_lbs"].isna() & combined["planned_sales_lbs"].notna()
+    combined.loc[demand_missing, "forecast_demand_lbs"] = combined.loc[demand_missing, "planned_sales_lbs"]
+    if not combined["forecast_demand_lbs"].notna().any():
+        diagnostics["warnings"].append("No verified planned-sales values matched the shared inventory period; planned sales remain unavailable.")
+
+    # Current Week Model is the only workbook source for the contribution
+    # margin and four-week forward plan used by the executive cards. When
+    # inventory quantities come from a compatible ACTUAL timeline fallback,
+    # those fields would otherwise disappear because the timeline contains
+    # inventory only. Re-attach them by complete product identity and an
+    # exact year/week pair. A different period is never used, so a Week 40
+    # Current Week Model cannot be presented with Week 42 ACTUAL inventory.
+    current_metric_columns = ("contribution_margin", "upcoming_demand_lbs")
+    if not current.empty and not combined.empty and {"year", "week"}.issubset(combined.columns):
+        current_metrics = current.copy()
+        current_metrics, _ = _normalize_inventory_dimensions(current_metrics)
+        for column in current_metric_columns:
+            if column not in current_metrics:
+                current_metrics[column] = pd.NA
+        current_year = pd.to_numeric(current_metrics.get("year"), errors="coerce")
+        current_week = pd.to_numeric(current_metrics.get("week"), errors="coerce")
+        current_metrics = current_metrics.loc[current_year.notna() & current_week.notna()].copy()
+        selected_pairs = {
+            (int(year), int(week))
+            for year, week in zip(
+                pd.to_numeric(combined["year"], errors="coerce"),
+                pd.to_numeric(combined["week"], errors="coerce"),
+            )
+            if pd.notna(year) and pd.notna(week)
+        }
+        if selected_pairs and not current_metrics.empty:
+            current_metrics["_period_pair"] = list(zip(
+                pd.to_numeric(current_metrics["year"], errors="coerce"),
+                pd.to_numeric(current_metrics["week"], errors="coerce"),
+            ))
+            current_metrics = current_metrics.loc[current_metrics["_period_pair"].isin(selected_pairs)].copy()
+            for column in current_metric_columns:
+                if column not in combined:
+                    combined[column] = pd.NA
+                combined[column] = pd.to_numeric(combined[column], errors="coerce")
+            current_keys = current_metrics.apply(_inventory_identity_key, axis=1)
+            for row_index, inventory_row in combined.iterrows():
+                year_value = pd.to_numeric(inventory_row.get("year"), errors="coerce")
+                week_value = pd.to_numeric(inventory_row.get("week"), errors="coerce")
+                if pd.isna(year_value) or pd.isna(week_value):
+                    continue
+                pair = (int(year_value), int(week_value))
+                identity = _inventory_identity_key(inventory_row)
+                candidates = current_metrics.loc[
+                    current_metrics["_period_pair"].map(lambda value: value == pair)
+                    & current_keys.map(lambda value: value == identity)
+                ]
+                if candidates.empty:
+                    continue
+                filled_any = False
+                for column in current_metric_columns:
+                    if pd.notna(combined.at[row_index, column]):
+                        continue
+                    values = pd.to_numeric(candidates[column], errors="coerce").dropna()
+                    if values.empty:
+                        continue
+                    combined.at[row_index, column] = float(values.sum())
+                    filled_any = True
+                if filled_any:
+                    diagnostics["filled_current_week_metrics"] += 1
+            combined.drop(columns=["_period_pair"], inplace=True, errors="ignore")
+
+    combined["inventory_quantity"] = combined["stored_lbs"]
+    combined["metric_type"] = "stored_inventory"
+    combined["units"] = combined.get("units", "lbs").fillna("lbs") if hasattr(combined.get("units", "lbs"), "fillna") else "lbs"
+    combined["source_sheet"] = combined.get("source_sheet", provenance)
+    combined["source_sheet"] = combined["source_sheet"].fillna(provenance).astype("string")
+    if "source_provenance" not in combined:
+        combined["source_provenance"] = provenance
+    combined["source_provenance"] = combined["source_provenance"].fillna(provenance).astype("string")
+    combined["inventory_state"] = combined.get("inventory_state", "Actual").fillna("Actual") if hasattr(combined.get("inventory_state", "Actual"), "fillna") else "Actual"
+    dedupe_fields = [field for field in ["product", "variety", "size", "classification"] if field in combined]
+    # Crop year/week is the preferred period identity.  In particular, do
+    # not count a Current Week row with a missing date again when the matching
+    # ACTUAL timeline row carries the same year/week and a concrete date.
+    if {"year", "week"}.issubset(combined.columns) and combined[["year", "week"]].notna().any(axis=None):
+        dedupe_fields.extend(field for field in ["year", "week"] if field in combined)
+    elif "reporting_date" in combined:
+        dedupe_fields.append("reporting_date")
+    combined = combined.drop_duplicates(subset=dedupe_fields, keep="first").reset_index(drop=True)
+    return combined, diagnostics
 
 
 def report_to_frame(report: WorkbookReport) -> pd.DataFrame:

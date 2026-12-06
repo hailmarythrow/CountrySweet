@@ -17,6 +17,25 @@ from typing import Any
 DEFAULT_CONFIG_NAME = "csub_demo_workbook.json"
 
 
+def should_publish_snapshot(
+    *,
+    snapshots_enabled: bool,
+    source_type: str,
+    publish_requested: bool = True,
+) -> bool:
+    """Return whether a workbook activation may advance shared Firebase state.
+
+    A local-linked workbook is explicitly a read-only preview.  Keeping this
+    decision in a small pure helper makes the no-Firebase-write guarantee
+    testable without importing Streamlit or touching a live Firebase client.
+    """
+    return bool(
+        snapshots_enabled
+        and publish_requested
+        and str(source_type or "").strip() != "local_link"
+    )
+
+
 @dataclass(frozen=True)
 class LocalWorkbookLink:
     """A persisted reference to a local OneDrive-synchronized workbook."""

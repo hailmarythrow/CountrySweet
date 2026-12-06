@@ -233,6 +233,22 @@ def apply_theme(dark: bool, header_image_path: Path | None = None) -> None:
     div.st-key-workbook_ready_card div[data-testid="stButton"] .stMarkdownEllipsis {{ color: #091522 !important; font-weight: 700 !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; overflow-wrap: anywhere; line-height: 1.15; text-align: center; }}
     div.st-key-workbook_ready_card .cs-workbook-refresh-time {{ color: #FFFFFF !important; font-size: .95rem; font-weight: 500; line-height: 1.35; margin: .15rem 0 .75rem; overflow-wrap: anywhere; }}
     div.st-key-workbook_ready_card .cs-workbook-save-time {{ color: var(--cs-muted) !important; font-size: .82rem; font-weight: 400; line-height: 1.3; margin: -.45rem 0 .7rem; overflow-wrap: anywhere; }}
+    div.st-key-workbook_activity_toggle {{ margin: .1rem 0 .25rem; }}
+    div.st-key-workbook_activity_toggle div[data-testid="stButton"] > button {{ width: auto !important; min-height: 0 !important; padding: .15rem 0 !important; background: transparent !important; color: #FFFFFF !important; border: 0 !important; border-radius: 0 !important; font-weight: 600 !important; text-align: left !important; box-shadow: none !important; }}
+    div.st-key-workbook_activity_toggle div[data-testid="stButton"] > button:hover, div.st-key-workbook_activity_toggle div[data-testid="stButton"] > button:focus-visible {{ color: var(--cs-accent) !important; background: transparent !important; text-decoration: underline; }}
+    div.st-key-workbook_activity_toggle div[data-testid="stButton"] > button p {{ color: inherit !important; font-size: .95rem !important; line-height: 1.35 !important; font-weight: inherit !important; white-space: normal !important; }}
+    div.st-key-workbook_activity_panel {{ margin: .15rem 0 .8rem; padding: .75rem .85rem .45rem; background: rgba(6, 20, 31, .78); border: 1px solid rgba(185, 199, 213, .2); border-radius: .6rem; }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-title {{ color: #FFFFFF; font-size: .9rem; font-weight: 700; margin: 0 0 .55rem; }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-entry {{ padding: .55rem 0; border-top: 1px solid rgba(185, 199, 213, .14); }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-entry:first-of-type {{ border-top: 0; padding-top: 0; }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-entry-head {{ display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; color: #FFFFFF; font-size: .8rem; line-height: 1.25; }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-status {{ display: inline-flex; align-items: center; justify-content: center; width: 1.05rem; height: 1.05rem; border-radius: 50%; background: #2D8B69; color: #FFFFFF; font-size: .7rem; font-weight: 800; }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-action {{ color: var(--cs-muted); }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-role {{ color: #B9F3D7; font-size: .7rem; text-transform: capitalize; }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-file {{ margin: .25rem 0 .1rem 1.4rem; color: #D8E2ED; font-size: .78rem; line-height: 1.3; overflow-wrap: anywhere; }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-time {{ margin-left: 1.4rem; color: var(--cs-muted); font-size: .72rem; line-height: 1.25; }}
+    div.st-key-workbook_activity_panel .cs-workbook-activity-empty {{ color: var(--cs-muted); font-size: .78rem; line-height: 1.35; padding: .15rem 0 .45rem; }}
+    div.st-key-workbook_activity_panel div[data-testid="stButton"] > button {{ min-height: 0 !important; margin-top: .25rem; padding: .2rem .45rem !important; background: rgba(244,124,53,.12) !important; color: var(--cs-accent) !important; border: 1px solid rgba(244,124,53,.42) !important; border-radius: .35rem !important; font-size: .75rem !important; }}
     div.st-key-workbook_ready_card .cs-workbook-refresh-feedback {{ border-radius: .45rem; padding: .35rem .55rem; margin: -.1rem 0 .7rem; font-size: .78rem; line-height: 1.25; font-weight: 500; overflow-wrap: anywhere; }}
     div.st-key-workbook_ready_card .cs-workbook-refresh-feedback--loading {{ color: #D8E2ED; background: rgba(185,199,213,.10); }}
     div.st-key-workbook_ready_card .cs-workbook-refresh-feedback--success {{ color: #B9F3D7; background: rgba(66,165,131,.16); }}
@@ -316,33 +332,108 @@ def apply_theme(dark: bool, header_image_path: Path | None = None) -> None:
     div.st-key-filters_panel div[data-baseweb="select"] > div {{ min-height: 2rem; }}
     div.st-key-filters_panel [data-testid="stButtonGroup"] {{ width: 100%; }}
     div.st-key-filters_panel [data-testid="stButtonGroup"] button {{ min-height: 2rem; white-space: nowrap; }}
-    /* X-Blocking reuses the dashboard's variety/size tile language while
-       keeping its existing multi-select behavior. */
-    div.st-key-x_blocking_filter_controls [data-testid="stHorizontalBlock"] {{ gap: .8rem; align-items: stretch !important; }}
-    div.st-key-x_filter_tile_variety, div.st-key-x_filter_tile_size {{
-        min-height: 112px; height: 100%; box-sizing: border-box; padding: 12px;
-        background: rgba(12, 24, 36, .72); border: 1px solid var(--cs-border); border-radius: 10px;
+    div.st-key-x_blocking_amber_threshold_control {{ width: 100%; max-width: 260px; }}
+    div.st-key-x_blocking_amber_threshold_control [data-testid="stTextInput"] {{ width: 100%; }}
+    /* The compact +/- columns can collapse Streamlit's button content wrapper
+       to zero width. Keep the glyphs centered and visible without widening
+       the control or affecting any other dashboard buttons. */
+    div.st-key-x_blocking_amber_threshold_control div[data-testid="stButton"] button > div,
+    div.st-key-x_blocking_amber_threshold_control div[data-testid="stButton"] button > div > span,
+    div.st-key-x_blocking_amber_threshold_control div[data-testid="stButton"] [data-testid="stMarkdownContainer"] {{
+        width: 100% !important; min-width: 0 !important; flex: 1 1 auto !important; overflow: visible !important;
+        display: flex !important; align-items: center !important; justify-content: center !important;
     }}
-    div.st-key-x_filter_tile_variety {{ border-color: #39C982; }}
-    div.st-key-x_filter_tile_size {{ border-color: #38BDF8; }}
-    div.st-key-x_filter_tile_variety .cs-filter-control-label, div.st-key-x_filter_tile_size .cs-filter-control-label {{
-        display: flex; align-items: center; min-height: 30px; margin: 0 0 8px;
-        color: var(--cs-heading); font-size: 15px; font-weight: 600; line-height: 1.2; gap: 8px;
+    div.st-key-x_blocking_amber_threshold_control div[data-testid="stButton"] button {{ position: relative !important; }}
+    div.st-key-x_blocking_amber_threshold_control div[data-testid="stButton"] button > div {{
+        position: absolute !important; inset: 0 !important; width: auto !important; flex: none !important;
     }}
-    div.st-key-x_filter_tile_variety .cs-filter-control-label .cs-inline-icon {{ color: #39C982; width: 26px; height: 26px; }}
-    div.st-key-x_filter_tile_size .cs-filter-control-label .cs-inline-icon {{ color: #38BDF8; width: 26px; height: 26px; }}
-    div.st-key-x_filter_tile_variety [data-baseweb="select"] > div, div.st-key-x_filter_tile_size [data-baseweb="select"] > div {{ min-height: 38px; }}
-    div.st-key-x_filter_tile_variety [data-baseweb="select"] span, div.st-key-x_filter_tile_size [data-baseweb="select"] span,
-    div.st-key-x_filter_tile_variety [data-baseweb="select"] input, div.st-key-x_filter_tile_size [data-baseweb="select"] input {{
-        color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important; font-size: 14px !important;
+    div.st-key-x_blocking_amber_threshold_control div[data-testid="stButton"] [data-testid="stMarkdownContainer"] p {{
+        width: auto !important; min-width: 0 !important; overflow: visible !important; white-space: nowrap !important;
+        color: var(--cs-text) !important; font-size: 18px !important; line-height: 1 !important;
+        margin: 0 !important; text-align: center !important;
     }}
-    div.st-key-x_filter_tile_variety [data-tag], div.st-key-x_filter_tile_size [data-tag] {{
-        background: #168A58 !important; border: 1px solid #39C982 !important; color: #FFFFFF !important;
+    div.st-key-x_blocking_shortage_radar [data-testid="stPlotlyChart"] {{
+        border: 1px solid var(--cs-border); border-radius: 12px; padding: 4px 8px 0;
+        background: rgba(6, 20, 30, .72);
     }}
-    div.st-key-x_filter_tile_variety [data-tag] *, div.st-key-x_filter_tile_size [data-tag] * {{
-        color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important; opacity: 1 !important;
+    /* Keep the Plotly radar's non-interactive canvas and decorations neutral.
+       Cell selection is enabled only when the active event bridge supports it. */
+    div.st-key-x_blocking_shortage_radar .plotly .draglayer,
+    div.st-key-x_blocking_shortage_radar .plotly .draglayer *,
+    div.st-key-x_blocking_shortage_radar .plotly .cursor-pointer,
+    div.st-key-x_blocking_shortage_radar .plotly .cursor-pointer * {{
+        cursor: default !important;
     }}
-    div.st-key-x_filter_tile_variety [data-tag] svg, div.st-key-x_filter_tile_size [data-tag] svg {{ fill: none !important; stroke: #FFFFFF !important; }}
+    /* Seasonal radar navigation: large, branded action buttons stay visually
+       separate from the quieter editorial calendar headers inside Plotly. */
+    div.st-key-x_blocking_radar_navigation [data-testid="stHorizontalBlock"] {{
+        gap: 12px !important; align-items: stretch !important;
+    }}
+    div.st-key-x_blocking_radar_nav_previous div[data-testid="stButton"] > button,
+    div.st-key-x_blocking_radar_nav_current div[data-testid="stButton"] > button,
+    div.st-key-x_blocking_radar_nav_next div[data-testid="stButton"] > button {{
+        min-height: 50px !important; height: 50px !important; padding: .55rem .8rem !important;
+        border-radius: 10px !important; border: 1px solid #F47C35 !important;
+        background: #F47C35 !important; color: #183123 !important;
+        font-size: 15px !important; font-weight: 700 !important; line-height: 1.1 !important;
+        box-shadow: 0 3px 0 rgba(24, 49, 35, .22) !important;
+        transition: background-color .15s ease, transform .15s ease, box-shadow .15s ease;
+    }}
+    div.st-key-x_blocking_radar_nav_current div[data-testid="stButton"] > button {{
+        background: #FFF2DC !important; border-color: #F47C35 !important;
+    }}
+    div.st-key-x_blocking_radar_nav_previous div[data-testid="stButton"] > button:hover,
+    div.st-key-x_blocking_radar_nav_current div[data-testid="stButton"] > button:hover,
+    div.st-key-x_blocking_radar_nav_next div[data-testid="stButton"] > button:hover {{
+        background: #FF9455 !important; color: #183123 !important;
+        transform: translateY(-1px); box-shadow: 0 4px 0 rgba(24, 49, 35, .24) !important;
+    }}
+    div.st-key-x_blocking_radar_nav_current div[data-testid="stButton"] > button:hover {{
+        background: #FFE6C4 !important;
+    }}
+    div.st-key-x_blocking_radar_nav_previous div[data-testid="stButton"] > button:focus-visible,
+    div.st-key-x_blocking_radar_nav_current div[data-testid="stButton"] > button:focus-visible,
+    div.st-key-x_blocking_radar_nav_next div[data-testid="stButton"] > button:focus-visible {{
+        box-shadow: 0 0 0 2px #07111B, 0 0 0 4px rgba(244, 124, 53, .85) !important;
+    }}
+    div.st-key-x_blocking_radar_nav_previous div[data-testid="stButton"] > button:disabled,
+    div.st-key-x_blocking_radar_nav_next div[data-testid="stButton"] > button:disabled {{
+        opacity: .42 !important; transform: none !important; box-shadow: none !important;
+    }}
+    div.st-key-x_blocking_radar_combined_controls {{ margin-bottom: 10px !important; }}
+    div.st-key-x_blocking_radar_combined_controls [data-testid="stHorizontalBlock"] {{
+        align-items: flex-end !important; gap: 18px !important;
+    }}
+    div.st-key-x_blocking_radar_combined_controls [role="radiogroup"] {{
+        display: inline-flex !important; width: auto !important; max-width: 100%;
+        border: 1px solid rgba(244, 124, 53, .55); border-radius: 9px; overflow: hidden;
+        background: rgba(7, 17, 27, .55);
+    }}
+    div.st-key-x_blocking_radar_combined_controls [role="radio"] {{
+        min-height: 32px; padding: .28rem .72rem; color: var(--cs-muted) !important;
+        background: transparent !important; font-size: 13px; font-weight: 600;
+    }}
+    div.st-key-x_blocking_radar_combined_controls [role="radio"][aria-checked="true"] {{
+        color: #183123 !important; background: #F47C35 !important; font-weight: 700;
+    }}
+    div.st-key-x_blocking_radar_heading_row {{ margin-bottom: 4px !important; }}
+    div.st-key-x_blocking_radar_heading_row .cs-x-radar-legend {{ min-height: 24px; justify-content: flex-end; }}
+    @media (max-width: 760px) {{
+        div.st-key-x_blocking_radar_combined_controls [data-testid="stHorizontalBlock"] {{
+            gap: 12px !important; flex-wrap: wrap !important;
+        }}
+        div.st-key-x_blocking_radar_combined_controls [data-testid="stColumn"] {{
+            min-width: min(100%, 240px) !important;
+        }}
+    }}
+    .cs-x-radar-legend {{ display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; min-height: 36px; color: var(--cs-muted); font-size: 12px; }}
+    .cs-x-radar-legend span {{ display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }}
+    .cs-x-radar-dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 3px; }}
+    .cs-x-radar-dot--healthy {{ background: #168A58; }}
+    .cs-x-radar-dot--warning {{ background: #D97706; }}
+    .cs-x-radar-dot--shortage {{ background: #DC2626; }}
+    .cs-x-radar-dot--missing {{ background: #64748B; }}
+    div.st-key-x_blocking_decision_pathway [data-testid="stMetric"] {{ min-height: 104px; }}
     div.st-key-inventory_panel {{ background: var(--cs-panel); border: 1px solid var(--cs-border); border-radius: .7rem; padding: .55rem .65rem .25rem; min-height: 23rem; }}
     div.st-key-mix_panel {{ background: var(--cs-panel); border: 1px solid var(--cs-border); border-radius: .7rem; padding: .55rem .65rem 25.8px; min-height: 0; }}
     div.st-key-inventory_panel h4 {{ margin: 0 0 .2rem; }}
