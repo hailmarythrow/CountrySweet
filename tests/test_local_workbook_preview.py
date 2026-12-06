@@ -44,6 +44,18 @@ class LocalWorkbookPreviewTests(unittest.TestCase):
         settings_block = self.app_source[self.app_source.index('if active_page == "Settings":'):]
         self.assertIn("render_admin_workbook_control(firebase_employee)", settings_block)
 
+    def test_group6_thank_you_dialog_is_post_auth_and_session_scoped(self):
+        self.assertIn('@st.dialog(', self.app_source)
+        self.assertIn('"A Special Thank You to Country Sweet Produce!"', self.app_source)
+        self.assertIn('key="group6_thank_you_continue"', self.app_source)
+        self.assertIn('GROUP6_THANK_YOU_SEEN_UID_KEY', self.app_source)
+        self.assertIn('_maybe_show_group6_thank_you(firebase_employee, workbook_report)', self.app_source)
+        self.assertIn('if not FIREBASE_AUTH_CONFIG.enabled or employee is None or workbook_report is None:', self.app_source)
+
+    def test_group6_thank_you_dismissal_marks_seen(self):
+        self.assertIn('on_dismiss=_mark_group6_thank_you_seen', self.app_source)
+        self.assertIn('_mark_group6_thank_you_seen()\n        st.rerun()', self.app_source)
+
     def test_local_link_is_never_published(self):
         self.assertFalse(
             should_publish_snapshot(

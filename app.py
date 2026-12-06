@@ -181,6 +181,8 @@ AMBER_THRESHOLD_KEY = "x_blocking_amber_threshold_lbs"
 AMBER_THRESHOLD_TEXT_KEY = "x_blocking_amber_threshold_text"
 AMBER_THRESHOLD_ERROR_KEY = "x_blocking_amber_threshold_error"
 RADAR_RENDER_VERSION = "three-part-row-badges-v2"
+GROUP6_THANK_YOU_SEEN_UID_KEY = "group6_thank_you_seen_uid"
+GROUP6_THANK_YOU_PENDING_UID_KEY = "group6_thank_you_pending_uid"
 LOGGER.info(
     "snapshot.config app_path=%s enabled=%s namespace=%s firebase_project=%s",
     Path(__file__).resolve(),
@@ -246,6 +248,62 @@ def _adjust_amber_threshold(delta: int) -> None:
     st.session_state[AMBER_THRESHOLD_KEY] = value
     st.session_state[AMBER_THRESHOLD_TEXT_KEY] = f"{value:,}"
     st.session_state[AMBER_THRESHOLD_ERROR_KEY] = ""
+
+
+def _mark_group6_thank_you_seen() -> None:
+    """Remember that the current authenticated user dismissed the farewell."""
+    pending_uid = str(st.session_state.get(GROUP6_THANK_YOU_PENDING_UID_KEY, "")).strip()
+    if pending_uid:
+        st.session_state[GROUP6_THANK_YOU_SEEN_UID_KEY] = pending_uid
+    st.session_state.pop(GROUP6_THANK_YOU_PENDING_UID_KEY, None)
+
+
+@st.dialog(
+    "A Special Thank You to Country Sweet Produce!",
+    width="medium",
+    icon=":material/volunteer_activism:",
+    dismissible=True,
+    on_dismiss=_mark_group6_thank_you_seen,
+)
+def _show_group6_thank_you_dialog() -> None:
+    """Render the one-time Group 6 farewell without replacing the dashboard."""
+    st.markdown(
+        "Thank you, Country Sweet Produce, for allowing us the opportunity "
+        "to give back to our local community!\n\n"
+        "We truly enjoyed every meeting and appreciated all the thoughtful "
+        "advice and feedback you shared with us. Your guidance helped us "
+        "shape this dashboard into a meaningful companion to your data.\n\n"
+        "Thank you again for welcoming us into your business and making this "
+        "experience so memorable!"
+    )
+    st.markdown(
+        "**With gratitude,**  \n"
+        "Group 6  \n"
+        "Julie, Savanna, Yaretci, and Alex"
+    )
+    if st.button(
+        "Continue to Dashboard",
+        key="group6_thank_you_continue",
+        type="primary",
+        icon=":material/arrow_forward:",
+        width="stretch",
+    ):
+        _mark_group6_thank_you_seen()
+        st.rerun()
+
+
+def _maybe_show_group6_thank_you(
+    employee: FirebaseEmployee | None,
+    workbook_report: object | None,
+) -> None:
+    """Open the farewell once after authenticated dashboard readiness."""
+    if not FIREBASE_AUTH_CONFIG.enabled or employee is None or workbook_report is None:
+        return
+    uid = str(employee.uid or "").strip()
+    if not uid or st.session_state.get(GROUP6_THANK_YOU_SEEN_UID_KEY) == uid:
+        return
+    st.session_state[GROUP6_THANK_YOU_PENDING_UID_KEY] = uid
+    _show_group6_thank_you_dialog()
 
 
 def demo_data() -> pd.DataFrame:
@@ -2900,6 +2958,7 @@ if purchasing_view_available:
     navigation_pages.append("Purchasing & Loads")
 navigation_pages.append("Data Explorer & Quality")
 active_page = render_sidebar_navigation(navigation_pages, firebase_employee=firebase_employee)
+_maybe_show_group6_thank_you(firebase_employee, workbook_report)
 
 
 def _source_lineage_period(frame: pd.DataFrame | None) -> str:
